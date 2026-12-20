@@ -7306,9 +7306,6 @@ function remapIx3(s){
 // Сохранение v1 (3 уровня) → v2 (9 операций): Ферма, Ранчо и Сафари встали на места 1, 3 и 6.
 // v2 (9 операций) → v3 (скины, новые улучшения): поля v2 переносятся как есть. Без поля ix — раскладка 1 (с Птичьим двором).
 function migrateSave(){
-  /* PAGES */
-  if (PAGE_DEMO) return pageCrewSave();
-  /* КОНЕЦ PAGES */
   let v3 = null; try { v3 = JSON.parse(localStorage.getItem(SAVE_KEY)); } catch (e) {}
   if (v3 && v3.v === 3) return openByStars(remapIx3(remapIx(Object.assign(freshSave(), v3, { ix: v3.ix || 1 }))));
   let v2 = null; try { v2 = JSON.parse(localStorage.getItem(NAME + '.v2')); } catch (e) {}
@@ -7419,7 +7416,7 @@ function wallUp(){
 
 const G = {
   s: null, screen: 'menu', li: 0,
-  save: migrateSave(),
+  save: /* PAGES */PAGE_DEMO ? pageCrewSave() : /* КОНЕЦ PAGES */migrateSave(),
   timeScale: 1, acc: 0, lastNow: 0, bot: null, god: false, control: 'stick',   // джойстик по умолчанию (03.10: «перо» Андрею не зашло)
   ending: 0, endKind: '',
   born: [],            // сим-время появления i-го пришельца (для падения с неба)
