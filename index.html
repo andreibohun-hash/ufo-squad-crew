@@ -174,6 +174,7 @@ body.tut-on #toast{display:none}
 #toast{position:absolute;z-index:8;left:50%;bottom:calc(30px + env(safe-area-inset-bottom));transform:translateX(-50%);background:rgba(43,33,64,.9);color:#fff;
   padding:9px 15px;border-radius:15px;pointer-events:none;opacity:.98;transition:opacity .25s;font:800 15px var(--round);text-align:center;max-width:90%}
 #toast.hide{opacity:0}
+#toast.aboveWin{bottom:auto;top:calc(70px + env(safe-area-inset-top));width:max-content}
 /* --- экраны: DOM-оверлеи на весь кадр (§9) --- */
 #overlay{position:absolute;inset:0;display:none;background:rgba(20,11,51,.55)}
 #overlay.show{display:block}
@@ -782,6 +783,11 @@ button:focus-visible{outline:3px solid #51deff;outline-offset:3px}
 .cIntro .cFaces{display:inline-flex}
 .cIntro .crewFace+.crewFace{margin-left:-7px}
 .cGot{border-color:#baff74}
+.crewBanner .cSpread{justify-content:space-evenly}
+.crewBanner .cSpread.cChoice{padding-right:17px}
+.cSpread>span{display:flex;flex-direction:column;align-items:center;min-width:0;gap:0}
+.cSpread>span .crewFace{--face:29px}
+.cSpread>span b{font-size:12px;line-height:1.15;white-space:nowrap}
 .afterTools .toCrew{position:relative;color:#b9fa62;padding-right:10px}
 .toCrew i{width:9px;height:9px;position:absolute;top:6px;right:0;border-radius:50%;background:#ff5495;box-shadow:0 0 0 2px #1e0e46}
 .crewNotes{margin-top:12px;padding:8px 13px;border:2px solid #6f63bb;border-radius:20px;background:#30235c}
@@ -2564,11 +2570,8 @@ function crewInit(sv){
   if (!prev && step>=4) r.cards.magnet=CREW.counts[0];
   crewSync(r);
   const p=prev?.pending;
-  if (p && p.id===step && p.n>0 && p.n===crewPack(step) && Array.isArray(p.ids) && p.ids.length===2 &&
-      p.ids[0]!==p.ids[1] && p.ids.every(id=>crewHero(id)&&crewUnlocked(r,id)&&r.cards[id]<CREW_MAX)){
-    r.pending=crewOffer(r,[...p.ids,...crewArray(p.order)],p.n);
-    r.pending.pick=p.pick===1?1:0;
-  }
+  if (p && p.id===step && p.n>0 && p.n===crewPack(step) && Array.isArray(p.ids) && (p.ids.length===2 || p.ids.length===1) &&
+      p.ids[0]!==p.ids[1] && p.ids.every(id=>crewHero(id)&&crewUnlocked(r,id))) r.pending=crewRestoreOffer(r,p);
   if (step>=5 && prev?.trip?.start===crewTripStart(r)){
     const t=prev.trip;
     if (crewTrip(t.id)) r.trip={start:t.start,id:t.id,locked:!!t.locked};
@@ -2576,25 +2579,45 @@ function crewInit(sv){
   return r;
 }
 // Пара карточек фиксируется в момент победы. Расстановка и закрепления могут измениться в ангаре.
-function crewOffer(r,ids,n){
+function crewOffer(r,priority,n){
   const pool=crewHeroes(r).filter(id=>r.cards[id]<CREW_MAX);
-  const order=crewUnique([...ids,...pool]).filter(id=>pool.includes(id));
+  const order=crewUnique([...priority,...pool]).filter(id=>pool.includes(id));
   const both=r.step%CREW.bothEvery===0 && order.length>=2 &&
     pool.reduce((a,id)=>a+CREW_MAX-r.cards[id],0)>=2*n;
-  return {id:r.step,n,ids:order.slice(0,2),order,pick:0,both};
+  const ids=order.slice(0,2);
+  // Иначе обе одиночные пачки забрали бы последние карты друг друга и стали одинаковыми.
+  const split=ids.length===2 && ids.reduce((a,id)=>a+CREW_MAX-r.cards[id],0)<=n;
+  return {id:r.step,n,ids,order,pick:0,both,split};
+}
+// Если запоздалый ответ заполнил карту из следующего выбора, сохраняем сторону оставшегося
+// бойца. Замена и перенос выбора идут по уже показанному порядку, без повторного розыгрыша.
+function crewRestoreOffer(r,p){
+  const offer=crewOffer(r,[...crewArray(p.order),...p.ids],p.n);
+  if (!offer.ids.length) return null;
+  if (offer.ids.length===2 && offer.ids[0]===p.ids[1]) offer.ids.reverse();
+  const selected=p.ids[p.pick===1?1:0];
+  const target=offer.ids.includes(selected)?selected:offer.order[0];
+  offer.pick=offer.ids.indexOf(target);
+  return offer;
 }
 function crewDistribution(r,p,pick){
   if (!p || ![0,1,2].includes(pick)) return [];
-  let left=p.n*(pick===2?2:1);
-  const grant=new Map();
-  function add(id,amount){
+  // Для Take both планируем обе колонки одновременно. Два превью не могут
+  // обещать последнюю карту одному бойцу дважды. При позднем ответе одна уже выдана.
+  const paired=pick===2 || (p.both && p.free==null);
+  const slots=paired ? [0,1] : [pick], left=[p.n,p.n], parts=[[],[]], grant=new Map();
+  function add(i,id){
     if (!crewHero(id)||!crewUnlocked(r,id)) return;
-    const prev=grant.get(id)||0, n=Math.min(left,amount,CREW_MAX-r.cards[id]-prev);
-    if (n>0){ grant.set(id,prev+n); left-=n; }
+    const prev=grant.get(id)||0, n=Math.min(left[i],CREW_MAX-r.cards[id]-prev);
+    if (n>0){ grant.set(id,prev+n); parts[i].push({id,n}); left[i]-=n; }
   }
-  for (const id of pick===2?p.ids:[p.ids[pick]]) add(id,p.n);
-  for (const id of p.order) if (left>0) add(id,left);
-  return [...grant].map(([id,n])=>({id,n}));
+  for (const i of slots) add(i,p.ids[i]);
+  for (const i of slots){
+    const unchosen=!paired && p.free==null && p.split ? p.ids[1-i] : '';
+    for (const id of p.order) if (left[i]>0 && id!==unchosen) add(i,id);
+    if (left[i]>0 && unchosen) add(i,unchosen);
+  }
+  return pick===2 ? [...grant].map(([id,n])=>({id,n})) : parts[pick];
 }
 function crewApply(r,p,pick,late){
   const items=crewDistribution(r,p,pick), ranks=[];
@@ -2618,7 +2641,9 @@ function crewTake(sv,id,pick){
     const l=r.late;
     if (pick!==2 || !l || l.id!==id || l.free<0) return null;
     r.late=null;
-    return crewApply(r,l,1-l.free,true);
+    const receipt=crewApply(r,l,1-l.free,true);
+    if (p) r.pending=crewRestoreOffer(r,p);
+    return receipt;
   }
   if (pick===2 && !p.both || pick<2 && !p.ids[pick]) return null;
   if (r.late?.id===id){
@@ -11990,7 +12015,7 @@ let bannerUntil = 0, toastUntil = 0;
 function banner(html, sub){ const b = $('banner'); b.innerHTML = html + (sub ? '<small>' + sub + '</small>' : ''); b.classList.remove('hide'); bannerUntil = performance.now() + 2200; fxStart('banner', 2.2, html); }
 function hurtFlash(){ if (SH.REDUCED) return; const el = $('hurt'); el.classList.remove('on'); void el.offsetWidth; el.classList.add('on'); }
 function toast(msg, ms){ if (G.screen === 'game'){ log('event', 'toast.skip', msg.slice(0, 40)); return; }   // 28.10 (вечер, Андрей): «надписи снизу под пальцем не видны вообще — проще убрать»: в партии строки внизу нет
-  const t = $('toast'); t.textContent = msg; t.classList.remove('hide'); toastUntil = performance.now() + (ms || 1800); fxStart('toast', (ms || 1800) / 1000, msg); }
+  const t = $('toast'); t.classList.toggle('aboveWin',G.screen==='win' && !!G.s?.crewResult); t.textContent = msg; t.classList.remove('hide'); toastUntil = performance.now() + (ms || 1800); fxStart('toast', (ms || 1800) / 1000, msg); }
 // ===========================================================================
 // Интерфейс по холсту Claude Design «UFO Squad UI» (03.10): иконки, кристалл, звёзды, портреты моделей, схемы правил, экраны.
 // ===========================================================================
@@ -14521,6 +14546,9 @@ function crewClaim(id,pick,from){
   if (c?.w===id) c.receipt=got;
   save();
   crewReceipt(got,from);
+  const next=G.save.roster.pending;
+  // Если остался только один получатель, действует обычная автоматическая выдача.
+  if (got.late && next?.ids.length===1) crewClaim(next.id,0,'auto');
   return got;
 }
 function crewLeave(){
@@ -14555,7 +14583,8 @@ function crewWatch(){
     if (!receipt) return;
     log('bridge','reward',CREW_VIDEO);
     if (G.screen==='win' && !BRIDGE.leaving) goto('win');
-    toast(receipt.late?'Extra cards delivered!':'Both packs collected!',1600); Sfx.unlock();
+    if (receipt.late || G.screen!=='win') toast(receipt.late?'Extra cards delivered!':'Both packs collected!',1600);
+    Sfx.unlock();
   };
   BRIDGE.crewLate={id:CREW_VIDEO,give};
     G.adOn=true; Music.stop();
@@ -14638,6 +14667,14 @@ function crewUpList(r){
   }
   return list;
 }
+function crewSpread(items,choice=-1,active=false){
+  const summary=items.map(o=>crewHero(o.id).name+' +'+o.n).join(', ');
+  const button=choice>=0, label=!button && items.length===3;
+  const html=items.map(o=>'<span>'+crewFace(o.id)+'<b>'+(label?crewHero(o.id).name+' ':'')+'+'+o.n+'</b></span>').join('');
+  return button ? '<button data-act="pickcrew:'+choice+'" class="cChoice cSpread" aria-label="'+summary+'" aria-pressed="'+active+'">'+html+
+    '<i class="cTick">'+ic('check',14,3.8)+'</i></button>' :
+    '<span class="cGot cSpread" role="img" aria-label="'+summary+'">'+html+'</span>';
+}
 function crewBanner(s){
   const c=s.crewResult;
   if (!c?.progress || c.w<2) return null;
@@ -14655,6 +14692,7 @@ function crewBanner(s){
       c.w%5===0&&s.elite?.trip?crewTrip(s.elite.trip).name+' · '+s.elite.shots+' skills':crewGoal(r);
     html=p.ids.map((id,i)=>{
       const list=crewDistribution(r,p,i), rank=r.rank[id], h=crewHero(id);
+      if (list.length>2) return crewSpread(list,i,p.pick===i);
       const n=list[0].n, up=rank===1&&r.cards[id]+n>=CREW.counts[0], q=crewPrice(G.save,'hero',id);
       const sub=list.length>1 ? list.slice(1).map(a=>crewHero(a.id).name+' +'+a.n).join(' ') :
         up ? 'Lv 2 · '+(id==='magnet'?'4.5 m':id==='tesla'?'4 sec':h.up[0]) : q?'Lv '+rank+' · '+(q.have+n)+'/'+q.need+' cards':'Max level';
@@ -14670,7 +14708,7 @@ function crewBanner(s){
       '<span class="cFaces">'+team.slice(0,3).map(crewFace).join('')+'</span>'+ic('play',15)+'</button>';
   } else if (c.receipt){
     left=c.receipt.pick===2?'Both packs collected':'Cards collected'; right=crewGoal(r);
-    html=c.receipt.items.map(i=>'<span class="cGot">'+crewFace(i.id)+'<b>'+crewHero(i.id).name+' +'+i.n+'<small>Level '+r.rank[i.id]+(c.receipt.ranks.includes(i.id)?' up!':'')+'</small></b></span>').join('');
+    html=c.receipt.items.length>2 ? crewSpread(c.receipt.items) : c.receipt.items.map(i=>'<span class="cGot">'+crewFace(i.id)+'<b>'+crewHero(i.id).name+' +'+i.n+'<small>Level '+r.rank[i.id]+(c.receipt.ranks.includes(i.id)?' up!':'')+'</small></b></span>').join('');
   } else if (c.w===2){
     left='Coming up'; right='Win level 3';
     html='<div class="cIntro">'+crewFace('magnet')+'<strong>Meet your elites<small>Magnet &amp; Tesla</small></strong>'+crewFace('tesla')+'</div>';
