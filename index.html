@@ -10356,7 +10356,10 @@ function trTick(){
   const s = G.s, T = G.tr; if (!T) return;
   for (let i = T.pend.length - 1; i >= 0; i--) if (s.t >= T.pend[i].at) trPopNow(T.pend.splice(i, 1)[0]);
   if (Math.hypot(s.leader.vx, s.leader.vz) > .6){
-    if (!T.moved && T.step!=='demo') ftueMark(s,'steer');
+    if (!T.moved && T.step!=='demo'){
+      if (s.firstFlight) T.prog=s.t;
+      ftueMark(s,'steer');
+    }
     T.idle = s.t; T.moved = true;
   }
   if (T.step === 'demo'){
@@ -10375,11 +10378,27 @@ function trTick(){
     T.prog = T.hintFrom = s.t; ftueMark(s,'assist'); trAssist();
   }
 }
-// Урок стоит дольше 20 с — помогаем делом: цели перебегают ближе к генералу.
+// Оставляем место под петлю и вдоль стен. В углу смотрим чуть дальше, чтобы обойти собственный хвост.
+function trHelpPoint(s){
+  const l=s.leader, heading=Math.atan2(l.hz,l.hx);
+  let best=null, clearance=-1;
+  for (const r of [3.5,4.1]) for (let k=0;k<72;k++){
+    const a=heading+Math.ceil(k/2)*(k%2?1:-1)*Math.PI/36;
+    const x=l.x+Math.cos(a)*r, z=l.z+Math.sin(a)*r;
+    if (Math.abs(x)>s.FX-2 || Math.abs(z)>s.FZ-2) continue;
+    let gap=r;
+    for (let i=0;i<s.n;i++) gap=Math.min(gap,Math.hypot(s.al[2*i]-x,s.al[2*i+1]-z));
+    if (gap>=1.35) return {x,z};
+    if (gap>clearance){ best={x,z}; clearance=gap; }
+  }
+  return best;
+}
+// Игрок уже начал движение, но пока не успел замкнуть петлю.
 function trAssist(){
   const s = G.s, Ld = s.leader; log('event', 'tut.assist', G.tr.step); anTutAssist();
   const L = trLive(); if (!L.length) return; let cx = 0, cz = 0; for (const a of L){ cx += a.x; cz += a.z; } cx /= L.length; cz /= L.length;
-  const nx = clamp(Ld.x + Ld.hx * 3.5, -s.FX + 2, s.FX - 2), nz = clamp(Ld.z + Ld.hz * 3.5, -s.FZ + 2, s.FZ - 2);   // цели подходят строем: кучка остаётся кучкой
+  const p = s.firstFlight ? trHelpPoint(s) : null;
+  const nx = p?.x ?? clamp(Ld.x + Ld.hx * 3.5, -s.FX + 2, s.FX - 2), nz = p?.z ?? clamp(Ld.z + Ld.hz * 3.5, -s.FZ + 2, s.FZ - 2);   // цели подходят строем: кучка остаётся кучкой
   L.forEach((a, i) => { const ox = G.tr.step === 'two' ? (i - 0.5) * 3.2 : a.x - cx, oz = G.tr.step === 'two' ? 0 : a.z - cz;
     a.x = clamp(nx + ox, -s.FX + 1.2, s.FX - 1.2); a.z = clamp(nz + oz, -s.FZ + 1.2, s.FZ - 1.2); a.born = s.t;
     const st = G.rs.get(a.id); if (st){ st.px = a.x; st.pz = a.z; } G.shocks.push({ x: a.x, z: a.z, R: 0.05, t0: s.t, col: WHITE }); });
