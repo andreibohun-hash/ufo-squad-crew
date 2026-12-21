@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>UFO Squad · Crew 1.0.10</title>
+<title>UFO Squad · Crew 1.0.11</title>
 <link rel="icon" href="data:,">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" content="#7ec8f0">
@@ -9140,36 +9140,174 @@ const hemi = new THREE.HemisphereLight('#ffffff', '#a7d68a', 1.7);
 const sun = new THREE.DirectionalLight('#fff3dc', 2.1); sun.position.set(-6, 14, 9);
 scene.add(hemi, sun);
 
-// Градиент «тун»-освещения: три ступени вместо плавной светотени (именованная константа арта).
-function makeToonGradient(){
-  const t = new THREE.DataTexture(new Uint8Array([110, 190, 255]), 3, 1, THREE.RedFormat);
-  t.minFilter = t.magFilter = THREE.NearestFilter; t.generateMipmaps = false; t.needsUpdate = true; return t;
+// Две программы для поля, корабля и портретов. RawShaderMaterial сохраняет один ключ для
+// обычного Mesh, InstancedMesh и рендера в текстуру. Варианты задаём uniform-параметрами.
+// Цвет, непрозрачность, сторона, глубина и смешивание остаются у отдельных материалов.
+const FIELD_VERTEX = `
+precision highp float;
+layout(location=0) in vec3 position;
+in vec3 normal, color, instanceColor;
+in mat4 instanceMatrix;
+uniform mat4 projectionMatrix, modelViewMatrix;
+uniform bool batched, tintVertices;
+uniform vec3 pigment;
+out vec3 vColor;
+out float vDepth;
+
+void vertexColor(){
+  vColor = pigment;
+  if (tintVertices) vColor *= color;
+  if (batched) vColor *= instanceColor;
 }
-const GRAD = makeToonGradient();
-const MAT_TOON = new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: GRAD });
-// Обводка «вывернутой оболочкой»: задние грани, раздутые по нормали на th.
-// Толщина отдельным параметром одной программы, в том числе у декораций.
+`;
+const FIELD_FRAGMENT = `
+precision highp float;
+in vec3 vColor;
+in float vDepth;
+uniform float opacity, fogNear, fogFar;
+uniform vec3 fogColor;
+uniform bool haze;
+out vec4 pixel;
+#include <tonemapping_pars_fragment>
+#include <colorspace_pars_fragment>
+
+vec4 displayColor(vec4 ink, bool compress){
+  if (compress) ink.rgb = NeutralToneMapping(ink.rgb);
+  vec4 result = sRGBTransferOETF(ink);
+  if (haze) result.rgb = mix(result.rgb, fogColor, smoothstep(fogNear, fogFar, vDepth));
+  return result;
+}
+`;
+
+// Модели освещают одно солнце и одна полусфера. Three обновляет их в координатах камеры.
+// Для стекла шлема оставляем исходный френель и экранный цвет без повторной гаммы.
+const MODEL_VS = FIELD_VERTEX + `
+uniform mat3 normalMatrix;
+uniform bool glass;
+out vec3 vNormal, vEye;
+void main(){
+  vec4 p = vec4(position, 1.0);
+  vec3 n = normal;
+  if (batched){
+    p = instanceMatrix * p;
+    mat3 m = mat3(instanceMatrix);
+    if (!glass) n /= vec3(dot(m[0],m[0]), dot(m[1],m[1]), dot(m[2],m[2]));
+    n = m * n;
+  }
+  vec4 mv = modelViewMatrix * p;
+  vDepth = -mv.z;
+  vNormal = normalize(normalMatrix * n);
+  vEye = glass ? normalize(-mv.xyz) : vec3(0.0);
+  vertexColor();
+  gl_Position = projectionMatrix * mv;
+}
+`;
+const MODEL_FS = FIELD_FRAGMENT + `
+in vec3 vNormal, vEye;
+struct Hemisphere { vec3 direction, skyColor, groundColor; };
+struct Sun { vec3 direction, color; };
+uniform Hemisphere hemisphereLights[1];
+uniform Sun directionalLights[1];
+uniform bool glass;
+uniform vec3 pigment;
+void main(){
+  vec3 n = normalize(vNormal);
+  if (glass){
+    float f = pow(1.0 - max(dot(n, normalize(vEye)), 0.0), 2.2);
+    pixel = vec4(mix(pigment, vec3(1.0), f), 0.06 + 0.78 * f);
+    return;
+  }
+  Hemisphere sky = hemisphereLights[0];
+  Sun sun = directionalLights[0];
+  float d = dot(n, sun.direction);
+  // Три прежних ступени 110, 190, 255 без выборки текстуры.
+  float ramp = (110.0 + 80.0*step(-1.0/3.0,d) + 65.0*step(1.0/3.0,d)) / 255.0;
+  vec3 indirect = mix(sky.groundColor, sky.skyColor, 0.5 * dot(n,sky.direction) + 0.5);
+  vec3 lambert = vColor * 0.31830988618;
+  pixel = displayColor(vec4(ramp * sun.color * lambert + indirect * lambert, opacity), true);
+}
+`;
+
+// Контур рисуем обратной стороной модели, сдвинутой по нормали. Для плоского цвета,
+// тени, частиц, отметок на земле и луча у тарелки достаточно того же прохода.
+const PAINT_VS = FIELD_VERTEX + `
+in vec2 uv;
+out vec2 vUv;
+uniform float thickness;
+void main(){
+  vec4 p = vec4(position + normal * thickness, 1.0);
+  if (batched) p = instanceMatrix * p;
+  vec4 mv = modelViewMatrix * p;
+  vDepth = -mv.z;
+  vUv = uv;
+  vertexColor();
+  gl_Position = projectionMatrix * mv;
+}
+`;
+const PAINT_FS = FIELD_FRAGMENT + `
+in vec2 vUv;
+uniform sampler2D decal;
+uniform bool textured, compress, beam;
+uniform float uT, uA;
+uniform vec3 uC;
+void main(){
+  if (beam){
+    float rings = 0.5 + 0.5 * sin(vUv.y * 22.0 + uT * 9.0);
+    pixel = vec4(uC, (0.18 + 0.55 * vUv.y + 0.22 * rings * vUv.y) * uA);
+    return;
+  }
+  vec4 ink = vec4(vColor, opacity);
+  if (textured) ink *= texture(decal, vUv);
+  pixel = displayColor(ink, compress);
+}
+`;
+
+function syncFieldMaterial(R, sc, cam, geo, object){
+  const u=this.uniforms, batched=!!object.isInstancedMesh, haze=!!sc.fog;
+  if (u.batched.value!==batched || u.haze.value!==haze || u.opacity.value!==this.opacity){
+    u.batched.value=batched; u.haze.value=haze; u.opacity.value=this.opacity;
+    this.uniformsNeedUpdate=true;
+  }
+  if (u.decal && u.decal.value!==this.map){
+    u.decal.value=this.map; u.textured.value=!!this.map;
+    this.uniformsNeedUpdate=true;
+  }
+}
+function fieldMaterial(model, {color=0xffffff, glass=false, beam=false, thickness=0, map=null, ...options}){
+  const pigment=new THREE.Color(color);
+  const u=THREE.UniformsUtils.clone(THREE.UniformsLib.fog);
+  u.pigment={value:pigment}; u.opacity={value:options.opacity ?? 1};
+  u.batched={value:false}; u.tintVertices={value:!!options.vertexColors}; u.haze={value:false};
+  if (model){
+    Object.assign(u,THREE.UniformsUtils.clone(THREE.UniformsLib.lights));
+    u.glass={value:glass};
+  } else {
+    u.decal={value:map}; u.textured={value:!!map}; u.compress={value:options.toneMapped!==false};
+    u.thickness={value:thickness}; u.beam={value:beam};
+    u.uT={value:0}; u.uA={value:0}; u.uC={value:new THREE.Color('#bff8ff')};
+  }
+  const m=new THREE.RawShaderMaterial({
+    name:model?'CrewModel':'CrewPaint', glslVersion:THREE.GLSL3, lights:model, fog:true,
+    vertexShader:model?MODEL_VS:PAINT_VS, fragmentShader:model?MODEL_FS:PAINT_FS,
+    uniforms:u, ...options
+  });
+  m.color=pigment; m.map=map;
+  m.defaultAttributeValues.instanceColor=[1,1,1];
+  m.defaultAttributeValues.normal=[0,0,1];
+  m.onBeforeRender=syncFieldMaterial;
+  return m;
+}
+function fieldToon(options){ return fieldMaterial(true,options); }
+function fieldPaint(options){ return fieldMaterial(false,options); }
+const MAT_TOON = fieldToon({vertexColors:true});
 const outlineMaterials = new Map();
 function makeOutlineMat(th){
-  if (outlineMaterials.has(th)) return outlineMaterials.get(th);
-  const m = new THREE.MeshBasicMaterial({ color: SH.OUT_COLOR, side: THREE.BackSide });
-  m.onBeforeCompile = sh=>{
-    sh.uniforms.uThickness={value:th};
-    sh.vertexShader = 'uniform float uThickness;\n'+sh.vertexShader.replace('#include <begin_vertex>', 'vec3 transformed = vec3(position) + normal * uThickness;');
-  };
-  m.customProgramCacheKey = ()=>'outline';
-  outlineMaterials.set(th,m); return m;
+  if (!outlineMaterials.has(th)) outlineMaterials.set(th,fieldPaint({color:SH.OUT_COLOR,side:THREE.BackSide,thickness:th}));
+  return outlineMaterials.get(th);
 }
 const MAT_OUT_ANIMAL = makeOutlineMat(SH.OUT_ANIMAL), MAT_OUT_ALIEN = makeOutlineMat(SH.OUT_ALIEN), MAT_OUT_HZ = makeOutlineMat(0.024);
-const MAT_WIRE = new THREE.MeshBasicMaterial({ color: '#ffe14a', toneMapped: false });   // провод под током — светится
-// Стекло шлема: почти прозрачное в центре, светлое по краю (френель) — шар читается и издалека. Поддерживает инстансинг.
-const GLASS_VS = 'varying vec3 vN; varying vec3 vV;\nvoid main(){\n  vec4 p = vec4(position, 1.0); vec3 n = normal;\n' +
-  '  #ifdef USE_INSTANCING\n  p = instanceMatrix * p; n = mat3(instanceMatrix) * n;\n  #endif\n' +
-  '  vec4 mv = modelViewMatrix * p; vN = normalize(normalMatrix * n); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv;\n}';
-const GLASS_FS = 'uniform vec3 uTint; varying vec3 vN; varying vec3 vV;\nvoid main(){\n  float f = pow(1.0 - max(dot(normalize(vN), normalize(vV)), 0.0), 2.2);\n' +
-  '  gl_FragColor = vec4(mix(uTint, vec3(1.0), f), 0.06 + 0.78 * f);\n}';   // центр почти прозрачный — видно лицо, край светится
-const MAT_GLASS = new THREE.ShaderMaterial({ vertexShader: GLASS_VS, fragmentShader: GLASS_FS, transparent: true, depthWrite: false,
-  uniforms: { uTint: { value: new THREE.Color('#e3f6ff') } } });
+const MAT_WIRE = fieldPaint({ color:'#ffe14a', toneMapped:false });
+const MAT_GLASS = fieldToon({color:'#e3f6ff', glass:true, transparent:true, depthWrite:false});
 // Примитивы деталей (единичные): сфера, куб (полный размер), цилиндр и конус (радиус 1, высота 1), тонкий тор, «камень».
 const PRIM = {
   s: new THREE.SphereGeometry(1, 14, 10), q: new THREE.SphereGeometry(1, 8, 6), b: new THREE.BoxGeometry(1, 1, 1),
@@ -9397,13 +9535,17 @@ const CROP_ART = [
   { name: 'atom',     fancy: false, draw: cropAtom },
   { name: 'triangle', fancy: false, draw: cropTriangle },
 ];
-const TEX_CROPS = CROP_ART.map(p => canvasTex(512, p.draw));
+// До захвата не нужны семь холстов 512×512. Рисуем каждый узор один раз, при первом показе.
+const cropTextures = [];
+function cropTexture(i){
+  return cropTextures[i] || (cropTextures[i] = canvasTex(512, CROP_ART[i].draw));
+}
 
 // Пул плоских инстансов, лежащих на земле (тени, кольца-подсказки).
 class FlatPool {
   constructor(tex, cap, color, opacity, parent, blend){
     const geo = new THREE.CircleGeometry(1, 24); geo.rotateX(-Math.PI / 2);
-    const mat = new THREE.MeshBasicMaterial({ map: tex, color, transparent: true, opacity, depthWrite: false, blending: blend || THREE.NormalBlending, toneMapped: false });
+    const mat = fieldPaint({ map: tex, color, transparent: true, opacity, depthWrite: false, blending: blend || THREE.NormalBlending, toneMapped: false });
     this.mesh = new THREE.InstancedMesh(geo, mat, cap); this.mesh.frustumCulled = false; this.mesh.count = 0; this.mesh.renderOrder = 1;
     for (let i = 0; i < cap; i++) this.mesh.setColorAt(i, WHITE);
     this.cap = cap; this.n = 0; parent.add(this.mesh);
@@ -9434,7 +9576,7 @@ class BeamPool {
 // Частицы: квадраты, всегда повёрнутые к камере. Живут в реальном времени.
 class Particles {
   constructor(tex, cap, blend, parent){
-    const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, blending: blend || THREE.NormalBlending, toneMapped: false });
+    const mat = fieldPaint({ map: tex, transparent: true, depthWrite: false, blending: blend || THREE.NormalBlending, toneMapped: false });
     this.mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), mat, cap); this.mesh.frustumCulled = false; this.mesh.count = 0; this.mesh.renderOrder = 5;
     for (let i = 0; i < cap; i++) this.mesh.setColorAt(i, WHITE);
     this.cap = cap; this.list = []; parent.add(this.mesh);
@@ -9463,13 +9605,10 @@ class Particles {
 }
 
 // --- тарелка (именованная модель, §11): корпус, обод с огнями, купол с пилотом, луч ---
-const BEAM_VS = 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }';
-const BEAM_FS = 'uniform float uT; uniform float uA; uniform vec3 uC; varying vec2 vUv;\n' +
-  'void main(){ float rings = 0.5 + 0.5 * sin(vUv.y * 22.0 + uT * 9.0); float a = (0.18 + 0.55 * vUv.y + 0.22 * rings * vUv.y); gl_FragColor = vec4(uC, a * uA); }';
 // «Наводка»: морковка-приманка (зовёт только тех, кого прицел уже возьмёт) — корнеплод остриём в землю, сверху ботва из трёх листиков; выше цыплёнка — видно издалека
 function makeCarrot(){
   const g = new THREE.Group(), body = new THREE.Group(); g.add(body);
-  const toon = (c) => new THREE.MeshToonMaterial({ color: c, gradientMap: GRAD });
+  const toon = (c) => fieldToon({ color: c });
   const root = new THREE.Mesh(PRIM.k, toon('#ff8a1f')); root.scale.set(0.26, 0.9, 0.26); root.rotation.x = Math.PI; root.position.y = 0.36; body.add(root);
   const rootO = new THREE.Mesh(PRIM.k, makeOutlineMat(0.05)); rootO.scale.copy(root.scale); rootO.rotation.copy(root.rotation); rootO.position.copy(root.position); body.add(rootO);
   for (let i = 0; i < 3; i++){ const a = i / 3 * Math.PI * 2, lf = new THREE.Mesh(PRIM.s, toon('#5fd35a')); lf.scale.set(0.08, 0.28, 0.13);
@@ -9478,10 +9617,10 @@ function makeCarrot(){
 }
 // «Наводка»: нора — земляной холмик, тёмная дыра и пара камешков; выглядывающий золотой зверь — своя модель (Herd на 1).
 function makeBurrow(b, root){
-  const g = new THREE.Group(), toon = c => new THREE.MeshToonMaterial({ color: c, gradientMap: GRAD });
+  const g = new THREE.Group(), toon = c => fieldToon({ color: c });
   const mound = new THREE.Mesh(PRIM.s, toon('#9a6a3e')); mound.scale.set(0.95, 0.32, 0.85); g.add(mound);
   const mo = new THREE.Mesh(PRIM.s, makeOutlineMat(0.05)); mo.scale.copy(mound.scale); g.add(mo);
-  const hole = new THREE.Mesh(new THREE.CircleGeometry(0.36, 24), new THREE.MeshBasicMaterial({ color: '#24150a' })); hole.rotation.x = -Math.PI / 2; hole.position.set(0, 0.33, 0.04); g.add(hole);
+  const hole = new THREE.Mesh(new THREE.CircleGeometry(0.36, 24), fieldPaint({ color: '#24150a' })); hole.rotation.x = -Math.PI / 2; hole.position.set(0, 0.33, 0.04); g.add(hole);
   for (const [px, pz, r] of [[0.75, 0.35, 0.12], [-0.7, 0.45, 0.09], [0.3, -0.75, 0.1]]){ const p = new THREE.Mesh(PRIM.r, toon('#b9ad9a')); p.scale.set(r, r * 0.7, r); p.position.set(px, r * 0.4, pz); g.add(p); }
   g.position.set(b.x, 0, b.z); root.add(g);
   return { g, peek: new Herd('gold_' + b.sp, 1, MAT_OUT_ANIMAL, root), next: 2 + Math.random() * 3 };
@@ -9489,7 +9628,7 @@ function makeBurrow(b, root){
 // «Наводка»: тонкие сплошные кольца эффектов вместо колец из точек (волна удара, зов морковки, угрозы) — картинка чище
 // (06.10, Андрей: «очень визуально шумно — сделать красиво, но с фидбэками»). Кадр: begin → push(x, z, R, цвет, прозрачность) → end.
 class RingFx {
-  constructor(n, root){ this.m = Array.from({ length: n }, () => { const r = new THREE.Mesh(new THREE.RingGeometry(0.94, 1, 72), new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0,
+  constructor(n, root){ this.m = Array.from({ length: n }, () => { const r = new THREE.Mesh(new THREE.RingGeometry(0.94, 1, 72), fieldPaint({ color: '#ffffff', transparent: true, opacity: 0,
     depthWrite: false, toneMapped: false, side: THREE.DoubleSide })); r.rotation.x = -Math.PI / 2; r.renderOrder = 4; r.visible = false; root.add(r); return r; }); this.i = 0; }
   begin(){ this.i = 0; }
   push(x, z, R, col, a){ const m = this.m[this.i++]; if (!m || a <= 0.01) return; m.visible = true; m.position.set(x, 0.055, z); m.scale.setScalar(Math.max(0.01, R)); m.material.color.copy(col); m.material.opacity = a; }
@@ -9497,22 +9636,21 @@ class RingFx {
 }
 function makeSaucer(){
   const g = new THREE.Group(), body = new THREE.Group(); g.add(body);
-  const toon = (c) => new THREE.MeshToonMaterial({ color: c, gradientMap: GRAD });
+  const toon = (c) => fieldToon({ color: c });
   const hull = new THREE.Mesh(PRIM.s, toon('#cfc8ff')); hull.scale.set(1.35, 0.32, 1.35); body.add(hull);
   const hullO = new THREE.Mesh(PRIM.s, makeOutlineMat(0.05)); hullO.scale.copy(hull.scale); body.add(hullO);
   const belly = new THREE.Mesh(PRIM.s, toon('#8f86e8')); belly.scale.set(0.8, 0.16, 0.8); belly.position.y = -0.16; body.add(belly);
   const rim = new THREE.Mesh(new THREE.TorusGeometry(1.32, 0.08, 8, 40), toon('#9d95f0')); rim.rotation.x = Math.PI / 2; body.add(rim);
-  const dome = new THREE.Mesh(new THREE.SphereGeometry(0.62, 20, 12, 0, Math.PI * 2, 0, Math.PI / 2), new THREE.MeshToonMaterial({ color: '#a8f4ff', gradientMap: GRAD, transparent: true, opacity: 0.55 }));
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(0.62, 20, 12, 0, Math.PI * 2, 0, Math.PI / 2), fieldToon({ color: '#a8f4ff', transparent: true, opacity: 0.55 }));
   dome.position.y = 0.16; body.add(dome);
   const pilot = new THREE.Mesh(PRIM.s, toon('#7ee34c')); pilot.scale.set(0.26, 0.22, 0.24); pilot.position.set(0, 0.36, 0); body.add(pilot);
-  for (const sx of [1, -1]){ const e = new THREE.Mesh(PRIM.s, new THREE.MeshBasicMaterial({ color: EYE })); e.scale.set(0.07, 0.085, 0.05); e.position.set(0.09 * sx, 0.39, 0.2); body.add(e); }
+  for (const sx of [1, -1]){ const e = new THREE.Mesh(PRIM.s, fieldPaint({ color: EYE })); e.scale.set(0.07, 0.085, 0.05); e.position.set(0.09 * sx, 0.39, 0.2); body.add(e); }
   const lights = [];
   for (let i = 0; i < 10; i++){
-    const a = i / 10 * Math.PI * 2, l = new THREE.Mesh(PRIM.s, new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false }));
+    const a = i / 10 * Math.PI * 2, l = new THREE.Mesh(PRIM.s, fieldPaint({ color: '#ffffff', toneMapped: false }));
     l.scale.setScalar(0.09); l.position.set(Math.cos(a) * 1.32, 0, Math.sin(a) * 1.32); body.add(l); lights.push(l);
   }
-  const beamMat = new THREE.ShaderMaterial({ vertexShader: BEAM_VS, fragmentShader: BEAM_FS, transparent: true, depthWrite: false, side: THREE.DoubleSide,
-    blending: THREE.AdditiveBlending, uniforms: { uT: { value: 0 }, uA: { value: 0 }, uC: { value: new THREE.Color('#bff8ff') } } });
+  const beamMat = fieldPaint({beam:true, transparent:true, depthWrite:false, side:THREE.DoubleSide, blending:THREE.AdditiveBlending});
   const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 1, 1, 32, 1, true), beamMat); beam.renderOrder = 4; g.add(beam);
   g.visible = false; g.userData = { body, lights, beam, beamMat, hull, belly, rim, busy: false };
   return g;
@@ -9557,25 +9695,7 @@ function portraitStudio(){
   const sunP = new THREE.DirectionalLight('#fff3dc', 2.3); sunP.position.set(-5, 9, 8); sc.add(sunP);
   return {sc,cam};
 }
-// Для обычного RenderTarget Three пропускает преобразование в экранные цвета.
-// Возвращаем те же Neutral и sRGB, что в экспорте WebP. Материалы игрового поля не меняем.
-function portraitMaterial(base, studio, shared){
-  if (base.isShaderMaterial) return base;   // стекло уже отдаёт экранный цвет
-  if (studio.materials.has(base)) return studio.materials.get(base);
-  const m=shared ? base.clone() : base;
-  const before=base.onBeforeCompile, key=base.customProgramCacheKey();
-  m.customProgramCacheKey=()=> 'portrait:'+Number(m.toneMapped)+':'+key;
-  m.onBeforeCompile=(sh,r)=>{
-    before.call(base,sh,r);
-    if(m.toneMapped){
-      sh.fragmentShader='#include <tonemapping_pars_fragment>\n'+sh.fragmentShader.replace(
-        '#include <tonemapping_fragment>', 'gl_FragColor.rgb = NeutralToneMapping(gl_FragColor.rgb);');
-    }
-    sh.fragmentShader=sh.fragmentShader.replace('#include <colorspace_fragment>', 'gl_FragColor = sRGBTransferOETF(gl_FragColor);');
-  };
-  if(shared) studio.materials.set(base,m);
-  return m;
-}
+// Обе программы выводят экранный цвет и для портрета. Модели поля и студия используют одни материалы.
 function drawPortrait(R, studio, key){
   const {sc,cam}=studio, box=new THREE.Box3(), ctr=new THREE.Vector3();
   const { g } = portraitGroup(key); sc.add(g); g.updateMatrixWorld(true);
@@ -9586,7 +9706,6 @@ function drawPortrait(R, studio, key){
       if(!o.material) return;
       const owned=key.startsWith('saucer') && !outlines.has(o.material);
       if(owned) materials.add(o.material);
-      if(studio.target) o.material=portraitMaterial(o.material,studio,!owned);
     });
     box.setFromObject(g, true); box.getCenter(ctr); const sz = box.getSize(new THREE.Vector3()), rad = 0.5 * Math.max(sz.x, sz.y, sz.z) * 1.08;
     const personal=/^(alien|general)_c_/.test(key);
@@ -9701,7 +9820,7 @@ async function portraitStrip(keys){
     const count=GPU.safe ? 1 : GPU.cap<=1.25 ? 2 : 4;
     const target=new THREE.WebGLRenderTarget(n*count,n), ctx=portraitCanvas(n);
     target.scissorTest=true;
-    p.studio={...portraitStudio(), materials:new Map(), target, ctx, frame:ctx.createImageData(n,n),
+    p.studio={...portraitStudio(), target, ctx, frame:ctx.createImageData(n,n),
       thumbs:Array.from({length:count},()=>portraitCanvas(n/2)), buffer:new Uint8Array(n*count*n*4)};
   }
   const {target}=p.studio, R=renderer, prev=R.getRenderTarget();
@@ -9758,8 +9877,8 @@ async function paintPortraits(){
 // ===========================================================================
 const W = { root: null, herds: {}, aliens: null, shadows: null, links: null, lasers: null, laserCore: null, rings: null,
   sparks: null, hearts: null, puffs: null, saucers: [], preview: null, theme: null };
-const LASER_MAT = new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.85, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false });
-const LINK_MAT = new THREE.MeshToonMaterial({ color: '#ffffff', gradientMap: GRAD });
+const LASER_MAT = fieldPaint({ color: '#ffffff', transparent: true, opacity: 0.85, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false });
+const LINK_MAT = fieldToon({ color: '#ffffff' });
 // Декор — тоже детали ART-формата (дерево, куст, акация, камень, тюк сена, сарай, мельница).
 const DECOR = {
   tree: (T) => [ { g: 'c', c: T.trunk, p: [0, 0.6, 0], s: [0.22, 1.2, 0.22] }, { g: 's', c: T.tree[0], p: [0, 1.7, 0], s: [1.05, 0.95, 1.05] },
@@ -9910,7 +10029,7 @@ const WATER_FS = 'uniform float uT; uniform vec3 uA; uniform vec3 uB; varying ve
 // Деревянная стенка (загон, корраль): столбики через ~1.1 м и две перекладины. Собирает инстансы для всех стенок разом.
 function buildWoodWalls(walls, col, root){
   if (!walls.length) return;
-  const posts = [], railMat = new THREE.MeshToonMaterial({ color: col, gradientMap: GRAD }), rails = new THREE.InstancedMesh(PRIM.b, railMat, walls.length * 2);
+  const posts = [], railMat = fieldToon({ color: col }), rails = new THREE.InstancedMesh(PRIM.b, railMat, walls.length * 2);
   const railsO = new THREE.InstancedMesh(PRIM.b, makeOutlineMat(0.02), walls.length * 2); let ri = 0;
   for (const w of walls){
     const L = Math.hypot(w.bx - w.ax, w.bz - w.az), np = Math.max(2, Math.round(L / 1.1) + 1), ang = -Math.atan2(w.bz - w.az, w.bx - w.ax);
@@ -9932,7 +10051,7 @@ function buildRiver(R, T, FX, root){
     const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); g.setIndex(idx);
     const m = new THREE.Mesh(g, mat); m.renderOrder = order; root.add(m); return m;
   };
-  strip(R.w / 2 + 0.55, 0.01, new THREE.MeshBasicMaterial({ color: T.sand, depthWrite: false, depthTest: false, side: THREE.DoubleSide }), -0.6);
+  strip(R.w / 2 + 0.55, 0.01, fieldPaint({ color: T.sand, depthWrite: false, depthTest: false, side: THREE.DoubleSide }), -0.6);
   W.water = strip(R.w / 2, 0.015, new THREE.ShaderMaterial({ vertexShader: WATER_VS, fragmentShader: WATER_FS, depthWrite: false, depthTest: false, side: THREE.DoubleSide,
     uniforms: { uT: { value: 0 }, uA: { value: new THREE.Color(T.water) }, uB: { value: new THREE.Color(T.water).lerp(new THREE.Color('#ffffff'), 0.45) } } }), -0.5);
   const deck = [], planks = [], posts = [];
@@ -9954,25 +10073,25 @@ function buildLights(lights, root){
   if (!lights.length) return;
   decorMesh(DECOR.tower(), lights.map(Lt => ({ x: Lt.x, z: Lt.z, s: 1, yaw: 0 })), root);
   for (const Lt of lights){
-    const lamp = new THREE.Mesh(PRIM.s, new THREE.MeshBasicMaterial({ color: '#fff6c0', toneMapped: false })); lamp.scale.setScalar(0.32); lamp.position.set(Lt.x, 5.25, Lt.z); root.add(lamp);
-    const spot = new THREE.Mesh(new THREE.CircleGeometry(1, 40), new THREE.MeshBasicMaterial({ color: '#fff3a6', transparent: true, opacity: 0.4, depthWrite: false, toneMapped: false })); spot.rotation.x = -Math.PI / 2; spot.position.y = 0.05; spot.renderOrder = 1; root.add(spot);
-    const rim = new THREE.Mesh(new THREE.RingGeometry(0.93, 1, 48), new THREE.MeshBasicMaterial({ color: '#fffbe0', transparent: true, opacity: 0.9, depthWrite: false, toneMapped: false })); rim.rotation.x = -Math.PI / 2; rim.position.y = 0.055; rim.renderOrder = 1; root.add(rim);
+    const lamp = new THREE.Mesh(PRIM.s, fieldPaint({ color: '#fff6c0', toneMapped: false })); lamp.scale.setScalar(0.32); lamp.position.set(Lt.x, 5.25, Lt.z); root.add(lamp);
+    const spot = new THREE.Mesh(new THREE.CircleGeometry(1, 40), fieldPaint({ color: '#fff3a6', transparent: true, opacity: 0.4, depthWrite: false, toneMapped: false })); spot.rotation.x = -Math.PI / 2; spot.position.y = 0.05; spot.renderOrder = 1; root.add(spot);
+    const rim = new THREE.Mesh(new THREE.RingGeometry(0.93, 1, 48), fieldPaint({ color: '#fffbe0', transparent: true, opacity: 0.9, depthWrite: false, toneMapped: false })); rim.rotation.x = -Math.PI / 2; rim.position.y = 0.055; rim.renderOrder = 1; root.add(rim);
     // луч (06.10, «что делает прожектор — непонятно»): прозрачный конус от лампы до пятна, вершины — каждый кадр (renderRules)
     const N = 24, pos = new Float32Array((N + 1) * 6), idx = []; for (let i = 0; i < N; i++){ const a = i * 2, b = a + 2; idx.push(a, b, a + 1, b, b + 1, a + 1); }
     const cg = new THREE.BufferGeometry(); cg.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage)); cg.setIndex(idx);
-    const cone = new THREE.Mesh(cg, new THREE.MeshBasicMaterial({ color: '#fff6c0', transparent: true, opacity: 0.1, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, toneMapped: false }));
+    const cone = new THREE.Mesh(cg, fieldPaint({ color: '#fff6c0', transparent: true, opacity: 0.1, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, toneMapped: false }));
     cone.frustumCulled = false; cone.renderOrder = 5; root.add(cone);
     W.lights.push({ Lt, lamp, spot, rim, cone, N });
   }
 }
 // Смерч: воронка из колец, каждое крутится и качается по-своему; у основания пыль.
 function buildTornado(root){
-  const g = new THREE.Group(), mat = new THREE.MeshToonMaterial({ color: '#d4d9e6', gradientMap: GRAD, transparent: true, opacity: 0.82 }), rings = [];
+  const g = new THREE.Group(), mat = fieldToon({ color: '#d4d9e6', transparent: true, opacity: 0.82 }), rings = [];
   for (let i = 0; i < 9; i++){
     const k = i / 8, r = 0.35 + k * k * 2.4, m = new THREE.Mesh(new THREE.TorusGeometry(r, 0.12 + k * 0.16, 6, 24), mat);
     m.rotation.x = Math.PI / 2; m.position.y = 0.3 + k * 6.2; g.add(m); rings.push(m);
   }
-  const core = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 0.3, 6.6, 20, 1, true), new THREE.MeshBasicMaterial({ color: '#eef1f7', transparent: true, opacity: 0.28, depthWrite: false, side: THREE.DoubleSide }));
+  const core = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 0.3, 6.6, 20, 1, true), fieldPaint({ color: '#eef1f7', transparent: true, opacity: 0.28, depthWrite: false, side: THREE.DoubleSide }));
   core.position.y = 3.4; g.add(core);
   g.visible = false; root.add(g); W.tornado = { g, rings, core, k: 0 };
 }
@@ -9988,7 +10107,7 @@ function bonusScenery(T,homes,ring,root){
     disc.push({g:'q',c:T.star,p:[x,.02,z],s:[.055,.005,.135],r:[0,-a/DEG,0]});
     if(i%2===0)disc.push({g:'q',c:T.star,p:[x,.02,z],s:[.135,.005,.055],r:[0,-a/DEG,0]});
   }
-  const geo=mergeParts(disc,[0,0,0]), pads=new THREE.InstancedMesh(geo,new THREE.MeshBasicMaterial({vertexColors:true,depthWrite:false,depthTest:false}),homes.length);
+  const geo=mergeParts(disc,[0,0,0]), pads=new THREE.InstancedMesh(geo,fieldPaint({vertexColors:true,depthWrite:false,depthTest:false}),homes.length);
   homes.forEach((h,i)=>{worldMatrix(h.x,0,h.z,0,1,1,1,0,_M);pads.setMatrixAt(i,_M);});
   pads.renderOrder=-.6; root.add(pads);
   if(T.extra==='amethyst'){
@@ -10228,7 +10347,7 @@ function buildBiome(T, ring, rnd, FX, FZ, free, root){
     : { n: 56, col: T.biome === 'arctic' ? ['#c3d9ee', '#cde0f2'] : ['#e2b672', '#e9c389'],  // рябь от ветра: четыре гребня
         parts: [{ g: 'q', c: '#ffffff', p: [0, 0.01, 0], s: [0.85, 0.002, 0.05], r: [0, 4, 0] }, { g: 'q', c: '#ffffff', p: [0.15, 0.01, 0.24], s: [0.75, 0.002, 0.045], r: [0, -6, 0] },
                  { g: 'q', c: '#ffffff', p: [-0.1, 0.01, -0.24], s: [0.7, 0.002, 0.045], r: [0, 7, 0] }, { g: 'q', c: '#ffffff', p: [0.05, 0.01, 0.48], s: [0.55, 0.002, 0.04], r: [0, -3, 0] }] });
-  const flat = new THREE.InstancedMesh(mergeParts(F.parts, [0, 0, 0]), new THREE.MeshBasicMaterial({ vertexColors: true, depthWrite: false, depthTest: false }), F.n);
+  const flat = new THREE.InstancedMesh(mergeParts(F.parts, [0, 0, 0]), fieldPaint({ vertexColors: true, depthWrite: false, depthTest: false }), F.n);
   const wind = rnd() * Math.PI, fc = new THREE.Color(); let n = 0;
   for (let i = 0; i < F.n; i++){
     const x = (rnd() * 2 - 1) * (FX + 6), z = (rnd() * 2 - 1) * (FZ + 6), s = 0.8 + rnd() * 0.9, yaw = jungle || F.spin ? rnd() * 6 : wind + (rnd() - 0.5) * 0.4, c = F.col[Math.floor(rnd() * F.col.length)];
@@ -10238,25 +10357,6 @@ function buildBiome(T, ring, rnd, FX, FZ, free, root){
   flat.count = n; flat.renderOrder = -0.9; root.add(flat);
 }
 
-// Вершинный и экземплярный цвета для всей партии. Там, где цвет задан материалом,
-// белый множитель оставляет освещение и палитру прежними. Один шейдер вместо четырёх.
-function unifyWorldMaterials(root){
-  root.traverse(o=>{
-    if (!o.isMesh) return;
-    const m=o.material;
-    if (o.isInstancedMesh && m.isMeshToonMaterial){
-      if (!o.instanceColor) o.instanceColor=new THREE.InstancedBufferAttribute(new Float32Array(o.instanceMatrix.count*3).fill(1),3);
-      if (!o.geometry.attributes.color){
-        o.geometry.setAttribute('color',new THREE.BufferAttribute(new Float32Array(o.geometry.attributes.position.count*3).fill(1),3));
-      }
-      m.vertexColors=true;
-    }
-    // Двухсторонние плоские кольца/прожекторы видны в один проход.
-    if (m.isMeshBasicMaterial && !m.toneMapped && !m.map && m.transparent && !o.isInstancedMesh){
-      m.side=THREE.DoubleSide; m.forceSinglePass=true;
-    }
-  });
-}
 // InstancedMesh владеет ещё и матрицами/цветами экземпляров. Удаления одной
 // geometry недостаточно. Общие модели и материалы живут между партиями.
 const oldMaterials = new Set();
@@ -10280,13 +10380,13 @@ function buildWorld(L){
   hemi.intensity = LT.hemi; hemi.groundColor.set(LT.ground); sun.intensity = LT.sun; sun.color.set(LT.sunCol);
   $('frame').style.background = T.ground;
   // земля
-  const ground = new THREE.InstancedMesh(new THREE.PlaneGeometry(600, 600), new THREE.MeshToonMaterial({ color: T.ground, gradientMap: GRAD }), 1);
+  const ground = new THREE.InstancedMesh(new THREE.PlaneGeometry(600, 600), fieldToon({ color: T.ground }), 1);
   ground.rotation.x = -Math.PI / 2; ground.renderOrder = -2; root.add(ground);
   // пятна травы — плоские круги двух оттенков
   const patchGeo = new THREE.CircleGeometry(1, 20); patchGeo.rotateX(-Math.PI / 2);
   for (const [col, y] of [[T.patchA, 0.006], [T.patchB, 0.009]]){
     const soft = new THREE.Color(T.ground).lerp(new THREE.Color(col), 0.4);   // цвет смешан заранее: прозрачность увела бы пятна в прозрачный проход поверх зверей
-    const N = 26, m = new THREE.InstancedMesh(patchGeo, new THREE.MeshBasicMaterial({ color: soft, depthWrite: false, depthTest: false }), N);   // непрозрачные: после земли (−2), до всего остального
+    const N = 26, m = new THREE.InstancedMesh(patchGeo, fieldPaint({ color: soft, depthWrite: false, depthTest: false }), N);   // непрозрачные: после земли (−2), до всего остального
     for (let i = 0; i < N; i++){ const s = 1.2 + rnd() * 3.2; _M.compose(_V.set((rnd() * 2 - 1) * (FX + 12), y, (rnd() * 2 - 1) * (FZ + 12)), _Q.identity(), _S.set(s * (0.8 + rnd() * 0.6), 1, s)); m.setMatrixAt(i, _M); }
     m.renderOrder = -1; root.add(m);
   }
@@ -10305,7 +10405,7 @@ function buildWorld(L){
   for (let x = -FX; x <= FX + 0.01; x += 2.2){ posts.push({ x, z: -FZ }, { x, z: FZ }); }
   for (let z = -FZ + 2.2; z < FZ - 0.01; z += 2.2){ posts.push({ x: -FX, z }, { x: FX, z }); }
   decorMesh([{ g: 'b', c: T.fence, p: [0, 0.45, 0], s: [0.16, 0.9, 0.16] }, { g: 'b', c: T.cap || T.fence, p: [0, 0.94, 0], s: [0.22, 0.08, 0.22] }], posts.map(p => ({ x: p.x, z: p.z, s: 1 })), root);
-  const railMat = new THREE.MeshToonMaterial({ color: T.fence, gradientMap: GRAD });
+  const railMat = fieldToon({ color: T.fence });
   const rails = new THREE.InstancedMesh(PRIM.b, railMat, 8); let ri = 0;   // 8 перил одним вызовом отрисовки
   for (const y of [0.38, 0.72]){
     for (const [x, z, w, d] of [[0, -FZ, FX * 2, 0.08], [0, FZ, FX * 2, 0.08], [-FX, 0, 0.08, FZ * 2], [FX, 0, 0.08, FZ * 2]]){
@@ -10337,7 +10437,7 @@ function buildWorld(L){
   buildWoodWalls(S0.walls, T.pen || T.fence, root);
   if (S0.river){ buildRiver(S0.river, T, FX, root);
     const hb = S0.animals.find(a => a.swim);
-    if (hb){ const sand = new THREE.Mesh(new THREE.CircleGeometry(hb.r * 1.75, 40), new THREE.MeshBasicMaterial({ color: T.sand, depthWrite: false, depthTest: false }));
+    if (hb){ const sand = new THREE.Mesh(new THREE.CircleGeometry(hb.r * 1.75, 40), fieldPaint({ color: T.sand, depthWrite: false, depthTest: false }));
       sand.rotation.x = -Math.PI / 2; sand.position.set(hb.x, 0.011, hb.z); sand.renderOrder = -0.55; root.add(sand);
       const pool = new THREE.Mesh(new THREE.CircleGeometry(hb.r * 1.5, 40), W.water.material); pool.rotation.x = -Math.PI / 2; pool.position.set(hb.x, 0.016, hb.z); pool.renderOrder = -0.45; root.add(pool); } }
   buildLights(S0.lights, root);
@@ -10370,7 +10470,7 @@ function buildWorld(L){
   W.aimDog = nDog ? new Herd('husky', nDog, MAT_OUT_HZ, root) : null;
   W.aimFarm = nFarm ? new Herd(T.hz.keeper, nFarm, MAT_OUT_HZ, root) : null;   // «Наводка»: фермер своей темы (06.10 — вместо стрелка)
   W.burrows = (S0.burrows || []).map(b => makeBurrow(b, root));
-  const laneMat = new THREE.MeshBasicMaterial({ color: T.lane ? new THREE.Color(T.lane) : new THREE.Color(T.ground).lerp(new THREE.Color('#8a6a44'), 0.42), depthWrite: false, depthTest: false });
+  const laneMat = fieldPaint({ color: T.lane ? new THREE.Color(T.lane) : new THREE.Color(T.ground).lerp(new THREE.Color('#8a6a44'), 0.42), depthWrite: false, depthTest: false });
   for (const Tr of S0.tractors){
     const len = (Tr.max - Tr.min) + CFG.TRACTOR_HL * 2 + 0.6, wid = CFG.TRACTOR_HW * 2 + 0.3, m = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), laneMat, 1);
     m.rotation.x = -Math.PI / 2; m.renderOrder = -1;
@@ -10382,9 +10482,9 @@ function buildWorld(L){
     const Lf = Math.hypot(f.bx - f.ax, f.bz - f.az), np = Math.max(2, Math.round(Lf / 1.1) + 1), ang = -Math.atan2(f.bz - f.az, f.bx - f.ax);
     for (let i = 0; i < np; i++){ const k = i / (np - 1); eposts.push({ x: f.ax + (f.bx - f.ax) * k, z: f.az + (f.bz - f.az) * k, s: 1 }); }
     for (const y of [0.4, 0.72]){ const w = new THREE.Mesh(PRIM.b, MAT_WIRE); w.scale.set(Lf, 0.035, 0.035); w.position.set((f.ax + f.bx) / 2, y, (f.az + f.bz) / 2); w.rotation.y = ang; root.add(w); }
-    const sg = new THREE.Mesh(PRIM.b, new THREE.MeshToonMaterial({ color: '#ffd23f', gradientMap: GRAD })); sg.scale.set(0.36, 0.26, 0.03);
+    const sg = new THREE.Mesh(PRIM.b, fieldToon({ color: '#ffd23f' })); sg.scale.set(0.36, 0.26, 0.03);
     sg.position.set((f.ax + f.bx) / 2, 0.98, (f.az + f.bz) / 2); sg.rotation.y = ang; root.add(sg);
-    const bolt = new THREE.Mesh(PRIM.b, new THREE.MeshBasicMaterial({ color: '#2b2140' })); bolt.scale.set(0.05, 0.18, 0.035); bolt.position.copy(sg.position); bolt.rotation.set(0, ang, 0.5); root.add(bolt);
+    const bolt = new THREE.Mesh(PRIM.b, fieldPaint({ color: '#2b2140' })); bolt.scale.set(0.05, 0.18, 0.035); bolt.position.copy(sg.position); bolt.rotation.set(0, ang, 0.5); root.add(bolt);
   }
   if (eposts.length) decorMesh(DECOR.epost(), eposts, root);
   // пулы эффектов
@@ -10408,10 +10508,10 @@ function buildWorld(L){
   W.ret = W.retPie = W.retLock = W.carrot = W.bigRing = W.growRings = W.markRings = PF.pie = PF.lock = null;
   if (S0.aim){
   W.ret = new THREE.Group(); W.ret.visible = false; root.add(W.ret);
-  { const m = (c, o) => new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: o, depthWrite: false, toneMapped: false, side: THREE.DoubleSide });
+  { const m = (c, o) => fieldPaint({ color: c, transparent: true, opacity: o, depthWrite: false, toneMapped: false, side: THREE.DoubleSide });
     const ring = new THREE.Mesh(new THREE.RingGeometry(0.92, 1, 72), m('#ffffff', 0.9)); ring.rotation.x = -Math.PI / 2; ring.position.y = 0.045; ring.renderOrder = 2;
     const fill = new THREE.Mesh(new THREE.CircleGeometry(1, 48), m('#ffffff', 0.1)); fill.rotation.x = -Math.PI / 2; fill.position.y = 0.04; fill.renderOrder = 1;
-    const pat = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ map: TEX_CROPS[0], transparent: true, opacity: 0.5, depthWrite: false, toneMapped: false })); pat.rotation.x = -Math.PI / 2; pat.position.y = 0.042; pat.renderOrder = 1;
+    const pat = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), fieldPaint({ transparent: true, opacity: 0.5, depthWrite: false, toneMapped: false })); pat.rotation.x = -Math.PI / 2; pat.position.y = 0.042; pat.renderOrder = 1;
     const ticks = []; for (let k = 0; k < 4; k++){ const tk = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.32), m('#ffffff', 0.95)); tk.rotation.x = -Math.PI / 2; tk.position.y = 0.046; W.ret.add(tk); ticks.push(tk); }
     W.ret.add(ring, fill, pat); W.ret.userData = { ring, fill, pat, ticks };
     W.retPie = new THREE.Mesh(new THREE.BufferGeometry(), m('#ffffff', 0.35)); W.retPie.rotation.x = -Math.PI / 2; W.retPie.position.y = 0.047; W.retPie.renderOrder = 3; W.retPie.visible = false; root.add(W.retPie); PF.pie = new PolyFill(W.retPie, 44);
@@ -10422,7 +10522,7 @@ function buildWorld(L){
       const f = new THREE.Mesh(new THREE.CircleGeometry(1, 40), m('#ffd34d', 0.16)); f.rotation.x = -Math.PI / 2; f.position.y = 0.043; f.renderOrder = 1;
       g.add(r, f); g.userData = { r, f }; root.add(g); return g; });
     // рост прицела: две ударные волны (зелёная и золотая) и «призрак» прежнего круга — светятся поверх травы
-    W.growRings = ['#d6ffb0', '#ffe35a', '#ffffff'].map(c => { const r = new THREE.Mesh(new THREE.RingGeometry(0.9, 1, 96), new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: 0, depthWrite: false,
+    W.growRings = ['#d6ffb0', '#ffe35a', '#ffffff'].map(c => { const r = new THREE.Mesh(new THREE.RingGeometry(0.9, 1, 96), fieldPaint({ color: c, transparent: true, opacity: 0, depthWrite: false,
       blending: THREE.AdditiveBlending, toneMapped: false, side: THREE.DoubleSide })); r.rotation.x = -Math.PI / 2; r.renderOrder = 5; r.visible = false; root.add(r); return r; });
     // «велик»: красный пунктир того размера, что нужен (обычное смешивание — в сложении красный на траве выходит жёлтым)
     { const N = 24, pos = [], idx = []; let v = 0;
@@ -10431,30 +10531,34 @@ function buildWorld(L){
       W.bigRing = new THREE.Mesh(geo, m('#ff4d4d', 0.9)); W.bigRing.rotation.x = -Math.PI / 2; W.bigRing.position.y = 0.052; W.bigRing.renderOrder = 5; W.bigRing.visible = false; root.add(W.bigRing); } }
   W.carrot = makeCarrot(); W.carrot.visible = false; root.add(W.carrot);   // «Наводка»: приманка
   }
-  W.disc = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ color: '#c8fbff', transparent: true, opacity: 0.12, depthWrite: false, toneMapped: false }));
+  W.disc = new THREE.Mesh(new THREE.BufferGeometry(), fieldPaint({ color: '#c8fbff', transparent: true, opacity: 0.12, depthWrite: false, toneMapped: false }));
   W.disc.rotation.x = -Math.PI / 2; W.disc.position.y = 0.017; W.disc.renderOrder = 0; W.disc.visible = false; root.add(W.disc); PF.disc = new PolyFill(W.disc, 34);
   // предпросмотр кольца: заливка того, что окажется внутри (пересобирается, пока голова рядом со строем)
-  W.preview = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ color: '#c9ffe0', transparent: true, opacity: 0.38, depthWrite: false, toneMapped: false }));
+  W.preview = new THREE.Mesh(new THREE.BufferGeometry(), fieldPaint({ color: '#c9ffe0', transparent: true, opacity: 0.38, depthWrite: false, toneMapped: false }));
   W.preview.rotation.x = -Math.PI / 2; W.preview.position.y = 0.02; W.preview.renderOrder = 0; W.preview.visible = false; root.add(W.preview); PF.preview = new PolyFill(W.preview, 72);
   // «Куча-мала»: конус внимания генерала — мягкий веер на траве (куда смотрит генерал, там и окружают)
-  W.cone = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ color: '#fff3c4', transparent: true, opacity: 0.14, depthWrite: false, toneMapped: false }));
+  W.cone = new THREE.Mesh(new THREE.BufferGeometry(), fieldPaint({ color: '#fff3c4', transparent: true, opacity: 0.14, depthWrite: false, toneMapped: false }));
   W.cone.rotation.x = -Math.PI / 2; W.cone.position.y = 0.018; W.cone.renderOrder = 0; W.cone.visible = false; root.add(W.cone); PF.cone = new PolyFill(W.cone, SH.CONE_SEG + 3);
   // кольцо вспышки после замыкания
-  W.flash = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false }));
+  W.flash = new THREE.Mesh(new THREE.BufferGeometry(), fieldPaint({ color: '#ffffff', transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false }));
   W.flash.rotation.x = -Math.PI / 2; W.flash.position.y = 0.03; W.flash.visible = false; root.add(W.flash); PF.flash = new PolyFill(W.flash, 128);
   // следы похищений: примятая трава цвета земли, светлее и желтее; прозрачные с проверкой глубины — звери и строй поверх
   const cropGeo = new THREE.PlaneGeometry(2, 2); cropGeo.rotateX(-Math.PI / 2);
   const cropCol = T.crop ? new THREE.Color(T.crop) : new THREE.Color(T.ground).lerp(new THREE.Color('#fff3b8'), 0.58);
   // пул — не меньше числа узоров: прогрев рисует каждый узор своим следом; узор следу назначается в кадре (material.map)
-  W.crops = Array.from({ length: Math.max(6, TEX_CROPS.length) }, () => { const m = new THREE.Mesh(cropGeo, new THREE.MeshBasicMaterial({ map: TEX_CROPS[0], color: cropCol, transparent: true, opacity: 0, depthWrite: false })); m.visible = false; root.add(m); return m; });
+  W.crops = Array.from({ length: Math.max(6, CROP_ART.length) }, () => { const m = new THREE.Mesh(cropGeo, fieldPaint({ color: cropCol, transparent: true, opacity: 0, depthWrite: false })); m.visible = false; root.add(m); return m; });
   // метка главной цели — пульсирующее кольцо на земле
-  W.bossMark = new THREE.Mesh(new THREE.RingGeometry(0.92, 1, 48), new THREE.MeshBasicMaterial({ color: '#ffc93c', transparent: true, opacity: 0.85, depthWrite: false, side: THREE.DoubleSide, toneMapped: false }));
+  W.bossMark = new THREE.Mesh(new THREE.RingGeometry(0.92, 1, 48), fieldPaint({ color: '#ffc93c', transparent: true, opacity: 0.85, depthWrite: false, side: THREE.DoubleSide, toneMapped: false }));
   W.bossMark.rotation.x = -Math.PI / 2; W.bossMark.position.y = 0.025; root.add(W.bossMark);
   // ореол ведущего
-  W.halo = new THREE.Mesh(new THREE.RingGeometry(0.28, 0.36, 32), new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.9, depthWrite: false, side: THREE.DoubleSide, toneMapped: false }));
+  W.halo = new THREE.Mesh(new THREE.RingGeometry(0.28, 0.36, 32), fieldPaint({ color: '#ffffff', transparent: true, opacity: 0.9, depthWrite: false, side: THREE.DoubleSide, toneMapped: false }));
   W.halo.rotation.x = -Math.PI / 2; W.halo.position.y = 0.03; root.add(W.halo);
   for (const sc of W.saucers){ sc.visible=false; sc.userData.beamMat.uniforms.uA.value = 0; }
-  unifyWorldMaterials(root);
+  // Плоские вспышки, кольца и метки видны с обеих сторон. Один проход без смены программы.
+  root.traverse(o=>{
+    const m=o.material;
+    if (o.isMesh && !o.isInstancedMesh && m.uniforms?.decal && m.transparent && !m.toneMapped && !m.map) m.side=THREE.DoubleSide;
+  });
   LASSO_BOOT.step(.81);
   log('event', 'world.build', 'level=' + (L.n || L.id) + ' theme=' + L.theme);
 }
@@ -11425,7 +11529,7 @@ function renderAim(dt){
   for (const m of [ud.ring, ud.fill]){ m.rotation.z = th; m.scale.set(R * (1 + st), R * (1 - st * 0.6), R); }
   _col.copy(charging ? AIM_COL.wait : AIM_COL[state]); ud.ring.material.color.copy(_col); ud.fill.material.color.copy(_col);
   ud.ring.material.opacity = (0.75 + 0.2 * Math.sin(t * 6)) * dim; ud.fill.material.opacity = (state === 'fit' ? 0.16 : 0.08) * dim + (ug < 0.4 ? 0.45 * (1 - ug / 0.4) : 0); ud.pat.material.opacity = (state === 'fit' ? 0.24 : 0.14) * dim;   // узор внутри — едва
-  ud.pat.material.map = TEX_CROPS[G.aimPat % TEX_CROPS.length];
+  ud.pat.material.map = cropTexture(G.aimPat % CROP_ART.length);
   // скобы: навёлся на подходящих — разошлись и дышат; захват — сходятся к кругу, растут и докручиваются всё быстрее;
   // метка — щёлкают внутрь, вспыхивают белым и пружинят обратно
   const lk = s.lock || 0, kc = (t - G.markClackT) / 0.28; let off = state === 'fit' && !charging ? 0.34 + 0.05 * Math.sin(t * 9) : 0.18;
@@ -12824,7 +12928,7 @@ function buildGrass(S0, T, root){
   W.grass = null; if (!S0.grass) return;
   const rnd = mulberry32(900 + (S0.L.n || 1) * 7), cols = [T.tree[0], T.tree[1], T.tree[2], T.tuft || T.patchA, T.patchB, '#7fb04a'];
   const disc = r => { const g = new THREE.CircleGeometry(r, 28), P = g.attributes.position; for (let i = 1; i < P.count; i++){ const k = 1 + (rnd() - 0.5) * 0.16; P.setXY(i, P.getX(i) * k, P.getY(i) * k); } return g; };
-  const gm = new THREE.MeshBasicMaterial({ color: new THREE.Color(T.ground).lerp(new THREE.Color('#1d4d22'), 0.45), depthWrite: false, depthTest: false });
+  const gm = fieldPaint({ color: new THREE.Color(T.ground).lerp(new THREE.Color('#1d4d22'), 0.45), depthWrite: false, depthTest: false });
   const xs = [];
   for (const P of S0.grass){
     const m = new THREE.Mesh(disc(P.r + 0.35), gm); m.rotation.x = -Math.PI / 2; m.position.set(P.x, 0.009, P.z); m.renderOrder = -0.95; root.add(m);   // земля под травой темнее
@@ -12876,7 +12980,7 @@ function buildOasis(S0, T, root){
   const rnd = mulberry32(950 + (S0.L.n || 1) * 7), water = T.water || '#3fb9e0';
   const bank = new THREE.CircleGeometry(O.r + 0.8, 40), P = bank.attributes.position;
   for (let i = 1; i < P.count; i++){ const k = 1 + (rnd() - 0.5) * 0.14; P.setXY(i, P.getX(i) * k, P.getY(i) * k); }
-  const sand = new THREE.Mesh(bank, new THREE.MeshBasicMaterial({ color: T.sand || '#e9dca2', depthWrite: false, depthTest: false }));
+  const sand = new THREE.Mesh(bank, fieldPaint({ color: T.sand || '#e9dca2', depthWrite: false, depthTest: false }));
   sand.rotation.x = -Math.PI / 2; sand.position.set(O.x, 0.011, O.z); sand.renderOrder = -0.6; root.add(sand);
   const mat = new THREE.ShaderMaterial({ vertexShader: WATER_VS, fragmentShader: POND_FS, depthWrite: false, depthTest: false,
     uniforms: { uT: { value: 0 }, uK: { value: 0 }, uA: { value: new THREE.Color(water) }, uB: { value: new THREE.Color(water).lerp(new THREE.Color('#ffffff'), 0.5) } } });
@@ -13011,7 +13115,7 @@ function renderEffects(dt){
     const cropEnd = (CFG.SAUCER_T + CFG.LIFT_T) * c.k + SH.SAUCER_LEAVE + (s.aim ? 0.4 : SH.CROP_HOLD), cf = s.aim ? 0.8 : SH.CROP_FADE;
     const a = E.outCubic(cl01(k / 0.45)), glow = 1 + 0.35 * cl01(1 - (k - CFG.LIFT_T * c.k * 0.6) / 0.5), u = cl01((t - c.t0 - cropEnd) / cf);
     const sc = c.r * (0.8 + 0.2 * a);
-    m.visible = true; m.position.set(c.x, 0.012, c.z); m.rotation.y = c.rot; m.scale.set(c.flip ? -sc : sc, 1, sc); m.material.map = TEX_CROPS[c.pat];
+    m.visible = true; m.position.set(c.x, 0.012, c.z); m.rotation.y = c.rot; m.scale.set(c.flip ? -sc : sc, 1, sc); m.material.map = cropTexture(c.pat);
     m.material.opacity = SH.CROP_A * (s.aim ? 0.42 : 1) * a * glow * (1 - u * u * (3 - 2 * u));   // «Наводка»: след блёклый
   }
   // кольца на земле: «магнит» замыкания и призрачное кольцо обучения (пул начат в render — в него пишут и звери, и правила)
@@ -13891,14 +13995,14 @@ function buildFloes(floes, root){
     }
   });
   const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); geo.setIndex(idx);
-  const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ vertexColors: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide }));
+  const mesh = new THREE.Mesh(geo, fieldPaint({ vertexColors: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide }));
   mesh.position.y = 0.012; mesh.renderOrder = -0.8; root.add(mesh);            // после земли, пятен и ряби — до всего остального
   return { mesh, floes };
 }
 // Песчаные полосы: пул плоских штрихов вокруг камеры, повёрнутых по ветру; бегут по ветру, на краях окна гаснут.
 function buildSandFx(T, root){
   const geo = new THREE.PlaneGeometry(1, 1); geo.rotateX(-Math.PI / 2);
-  const mat = new THREE.MeshBasicMaterial({ map: TEX_STREAK, color: SAND_FX.col, transparent: true, opacity: 0, depthWrite: false, toneMapped: false });
+  const mat = fieldPaint({ map: TEX_STREAK, color: SAND_FX.col, transparent: true, opacity: 0, depthWrite: false, toneMapped: false });
   const mesh = new THREE.InstancedMesh(geo, mat, SAND_FX.n); mesh.frustumCulled = false; mesh.count = 0; mesh.visible = false; mesh.renderOrder = 0.5; root.add(mesh);
   const r = mulberry32(5150), st = Array.from({ length: SAND_FX.n }, () => ({ u: r(), v: r(), len: 2.4 + r() * 3, w: 0.2 + r() * 0.14, sp: 0.75 + r() * 0.5 }));
   return { mesh, mat, st, k: 0, off: 0, sky: new THREE.Color(T.sky), haze: new THREE.Color(T.sandHaze || SAND_FX.haze) };
