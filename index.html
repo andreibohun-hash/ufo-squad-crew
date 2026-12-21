@@ -10302,16 +10302,22 @@ function startRingTutorial(fromDemo){
 // Ролик в начале (27.10, Андрей: «на старте покажем небольшой типа видосик, на котором отряд кольцом захватывает, чтобы игрок
 // понял визуально сразу, какая механика, а потом пробовал сам»). Не запись, а живая игра на автопилоте в рамке «видео»: генерал
 // сам обводит цыплёнка, кольцо, лазеры, тарелка. Касание — сразу к игре. Потом поле с нуля, тот же цыплёнок, «YOUR TURN!».
-const TR_DEMO = { WAIT:.85, RAMP:.12, TURN:2.4, AFTER:1.55, MAX:8, SKIP_T:.15 };
-// Сначала проходим сбоку от цели, затем поворачиваем, держа стик ближе к центру.
-// 0,3 м — небольшой запас на разгон. Для группы нужен более широкий поворот.
-function lessonPlan(dx,dz,speed,group=false){
-  const distance=Math.hypot(dx,dz), a=Math.atan2(dx,-dz), offset=group?1.23:1.03;
+const TR_DEMO = { WAIT:.85, RAMP:.12, TURN:2.4, AFTER:1.55, MAX:8, SKIP_T:.15,
+  FIRST:{distance:2.4,offset:.90,advance:.12,radius:.98},
+  CLASSIC:{distance:3.4,offset:1.03,advance:.3,radius:1.05},
+  GROUP:{offset:1.23,advance:.3,radius:1.21}
+};
+function lessonDistance(firstFlight){ return (firstFlight?TR_DEMO.FIRST:TR_DEMO.CLASSIC).distance; }
+// Подходим сбоку, затем ослабляем стик. Короткий подход оставляет запас при позднем
+// повороте. Показ и подсказка используют один жест. Правила замыкания петли общие.
+function lessonPlan(dx,dz,speed,group=false,firstFlight=false){
+  const shape=group?TR_DEMO.GROUP:firstFlight?TR_DEMO.FIRST:TR_DEMO.CLASSIC;
+  const distance=Math.hypot(dx,dz), a=Math.atan2(dx,-dz), offset=shape.offset;
   const length=Math.hypot(offset,distance), reach=SH.STICK_R-1;
   const x=reach*offset/length, y=-reach*distance/length;
   const power=(reach-SH.STICK_DEAD)/(SH.STICK_R-SH.STICK_DEAD);
-  const lead=TR_DEMO.RAMP*.5 + (length+.3)/(speed*power);
-  const radius=SH.STICK_DEAD+(SH.STICK_R-SH.STICK_DEAD)*(group?1.21:1.05)*TAU/(TR_DEMO.TURN*speed);
+  const lead=TR_DEMO.RAMP*.5 + (length+shape.advance)/(speed*power);
+  const radius=SH.STICK_DEAD+(SH.STICK_R-SH.STICK_DEAD)*shape.radius*TAU/(TR_DEMO.TURN*speed);
   return {x,y,lead,radius,a};
 }
 function lessonStick(t,plan){
@@ -10323,9 +10329,10 @@ function lessonStick(t,plan){
 }
 function trDemo(){
   const s = G.s, T = G.tr, A = trAnchor(); T.step = 'demo'; T.t0 = s.t; T.demoEnd = 0; T.demoCap = 0;
-  T.plan=lessonPlan(A.x-s.leader.x, A.z-3.4-s.leader.z, leaderCap(s));
+  const z=A.z-lessonDistance(s.firstFlight);
+  T.plan=lessonPlan(A.x-s.leader.x, z-s.leader.z, leaderCap(s),false,s.firstFlight);
   if (s.firstFlight) T.plan.wait = .32;
-  trPopNow({ sp: 'chick', x: A.x, z: A.z - 3.4 }); log('event', 'tut.demo', 'start');
+  trPopNow({ sp: 'chick', x: A.x, z }); log('event', 'tut.demo', 'start');
   anTut('010_start');                            // 1.0.6, F: ролик пошёл
 }
 // Ролик управляет тем же джойстиком, который видит игрок. Меняется только источник ввода.
@@ -10361,7 +10368,7 @@ function trGo(step){
   const s = G.s, T = G.tr, A = trAnchor(), lane = s.tractors[0], lz = lane ? lane.line : A.z - 5;
   T.step = step; T.t0 = s.t; T.prog = s.t; T.next = null;
   if (AN.TUT_AT[step]) anTut(AN.TUT_AT[step]);   // 1.0.6, F: пройден прошлый шаг (повтор того же шага дубля не шлёт)
-  if (step === 'one'){ T.k = 1; trPop('chick', A.x, A.z - 3.4, s.firstFlight ? .06 : .4); }
+  if (step === 'one'){ T.k = 1; trPop('chick', A.x, A.z - lessonDistance(s.firstFlight), s.firstFlight ? .06 : .4); }
   else if (step === 'two'){ trPop('chick', A.x - 2.9, A.z - 4.6, 0.2); trPop('bunny', A.x + 2.9, A.z - 5.4, 0.55); }
   else if (step === 'bunch'){ T.k = 2; const cx = A.x * 0.5; for (let i = 0; i < 3; i++){ const ang = i / 3 * TAU + 0.5; trPop('chick', cx + Math.cos(ang) * 0.36, lz + Math.sin(ang) * 0.32, 0.15 + i * 0.12); } }   // кучка на колее (три цыплёнка вплотную — кольцо из 11 обводит их с запасом), следом урок трактора
 }
@@ -10557,7 +10564,7 @@ function trDraw(s,t){
   }
   const demo = T.step === 'demo';
   if (!demo && (!near || T.next || INP.down || (T.moved && t - T.idle < TR.IDLE_T))) return;
-  const plan = demo ? T.plan : lessonPlan(c.cx-Ld.x,c.cz-Ld.z,leaderCap(s),group);
+  const plan = demo ? T.plan : lessonPlan(c.cx-Ld.x,c.cz-Ld.z,leaderCap(s),group,s.firstFlight);
   const idleStart = Math.max(T.t0,T.hintFrom||0,T.moved?T.idle+TR.IDLE_T:0);
   const u = demo ? t - T.t0 : (t-idleStart) % (TR_DEMO.WAIT+plan.lead+TR_DEMO.TURN+.4);
   const W2=fx.clientWidth, H2=fx.clientHeight, x=W2*.74, y=H2-Math.min(160,H2*.24);
