@@ -1156,12 +1156,12 @@ const LASSO_BOOT = (() => {
     document.getElementById('launchBar').style.width = n+'%';
     document.getElementById('launchValue').textContent = n+'%';
     indicator.setAttribute('aria-valuenow',n);
-    try { if (window.pfSdk && typeof pfSdk.loadingProgress==='function') pfSdk.loadingProgress(value); } catch(e){}
+    try { if ((void 0) && typeof pfSdk.loadingProgress==='function') pfSdk.loadingProgress(value); } catch(e){}
   }
   function ready(){
     if (finished) return;
     step(1); finished = true; panel.remove();
-    try { if (window.pfSdk && typeof pfSdk.ready==='function') pfSdk.ready(); } catch(e){}
+    try { if ((void 0) && typeof pfSdk.ready==='function') pfSdk.ready(); } catch(e){}
   }
   function paint(){
     // У скрытой вкладки нет rAF. Не оставляем оболочку ждать, пока она сама покажет игру.
@@ -2548,8 +2548,9 @@ function crewSync(r){
 function crewInit(sv){
   const prev=sv.roster?.v===1 ? sv.roster : null;
   const seen=LEVELS.map((_,i)=>i).filter(i=>Number.isInteger(sv.stars?.[i]) && sv.stars[i]>0);
-  const step=Math.max(seen.length,crewInt(prev?.step));
-  const leader=crewGeneral(prev?.leader)?.w<=step?prev.leader:step>=5?'captain':'rookie';
+  const earned=crewInt(prev?.step), step=Math.max(seen.length,earned);
+  const promote=earned<5 && step>=5;
+  const leader=promote?'captain':crewGeneral(prev?.leader)?.w<=step?prev.leader:step>=5?'captain':'rookie';
   const r=sv.roster={v:1,step,leader,seen,lap:Math.max(crewInt(sv.lapN),crewInt(prev?.lap)),cards:{},rank:{},grade:{},marks:{},teams:{},
     pins:prev?.pins, pending:null, late:null, trip:null, ship:crewShip(prev?.ship)?.w<=step?prev.ship:'classic',
     looks:{},notice:crewInt(prev?.notice),seenNotice:crewInt(prev?.seenNotice)};
@@ -2568,13 +2569,20 @@ function crewInit(sv){
     if (look && typeof look==='object') r.looks[id]={suit:String(look.suit||'').slice(0,24),hat:String(look.hat||'').slice(0,24)};
   }
   if (!prev && step>=4) r.cards.magnet=CREW.counts[0];
+  if (promote && r.teams.rookie) r.teams.captain=r.teams.rookie.slice();
   crewSync(r);
+  // Пока отряд выключен, звёзды могут уйти вперёд. Проверяем обещанную пачку
+  // по её исходному шагу, до найма новых бойцов и изменения размера пачек.
   const p=prev?.pending;
-  if (p && p.id===step && p.n>0 && p.n===crewPack(step) && Array.isArray(p.ids) && (p.ids.length===2 || p.ids.length===1) &&
-      p.ids[0]!==p.ids[1] && p.ids.every(id=>crewHero(id)&&crewUnlocked(r,id))) r.pending=crewRestoreOffer(r,p);
+  if (p && p.id===earned && p.n>0 && p.n===crewPack(earned) && Array.isArray(p.ids) && (p.ids.length===2 || p.ids.length===1) &&
+      p.ids[0]!==p.ids[1] && p.ids.every(id=>crewHero(id)?.w<=earned)) r.pending=crewRestoreOffer({...r,step:earned},p);
   if (step>=5 && prev?.trip?.start===crewTripStart(r)){
     const t=prev.trip;
-    if (crewTrip(t.id)) r.trip={start:t.start,id:t.id,locked:!!t.locked};
+    if (crewTrip(t.id)){
+      const uses={};
+      for (const {id} of CREW.trips) if (t.locked && Number.isInteger(t.uses?.[id])) uses[id]=crewInt(t.uses[id]);
+      r.trip={start:t.start,id:t.id,locked:!!t.locked,uses};
+    }
   }
   return r;
 }
@@ -2624,7 +2632,6 @@ function crewApply(r,p,pick,late){
   for (const {id,n} of items){
     r.cards[id]+=n;
     if (r.rank[id]===1 && r.cards[id]>=CREW.counts[0]){ r.rank[id]=2; ranks.push(id); }
-    if (r.rank[id]<6 && r.cards[id]>=crewNeed(r.rank[id]+1)) r.notice++;
   }
   return {id:p.id,items,ranks,pick,total:items.reduce((a,b)=>a+b.n,0),late};
 }
@@ -2684,6 +2691,13 @@ function crewWin(sv,ctx){
   if (general || heroes.length || promotions.length || result.ship) r.notice++;
   if (!progress) return result;
   const n=crewPack(w);
+  // Только победа с продвижением. Если состав менялся, отдельно считаем
+  // действие запасного Rhythm. Награду и обычные выстрелы это не затрагивает.
+  if (r.trip?.locked && crewTrip(ctx.trip)){
+    const uses=r.trip.uses;
+    uses[ctx.trip]=(uses[ctx.trip]||0)+crewInt(ctx.tripHits);
+    result.trip={...uses};
+  }
   if (w%5===0) r.trip=null;
   if (n){
     const p=crewOffer(r,[...r.pins,...r.teams[r.leader]],n);
@@ -2748,7 +2762,7 @@ function crewTripOptions(r){
 function crewTripPick(sv,id,lock=false){
   const r=sv.roster;
   if (!r || r.step<5 || r.trip?.locked || !crewTripOptions(r).some(t=>t.id===id)) return false;
-  r.trip={start:crewTripStart(r),id,locked:lock};
+  r.trip={start:crewTripStart(r),id,locked:lock,uses:{}};
   return true;
 }
 function crewTripActive(r){
@@ -2795,7 +2809,7 @@ function eliteStart(s,kit){
     const cd=CREW.cooldown[lv-1]*(leader==='prof'?[.9,.85,.75][grade-1]:1);
     team.push({id,pos,lv,need,cd,stats:eliteStats(id,lv),charge:need-1,ready:0,last:-100,used:0});
   }
-  s.elite={leader,grade,team,ship:crewShip(kit.ship)?.id||'classic',trip:crewTrip(kit.trip)?.id||'',boost:!!kit.boost,
+  s.elite={leader,grade,team,ship:crewShip(kit.ship)?.id||'classic',trip:crewTrip(kit.trip)?.id||'',tripHits:0,boost:!!kit.boost,
     rings:0,shots:0,first:-1,shipCharge:0,shipShots:0,prize:0,paid:0,cut:false,returning:false,spare:0,
     link:null,tag:null,food:null,echo:null,pulse:null};
 }
@@ -2834,14 +2848,17 @@ function eliteRecall(s,x,z,r,n,min=0){
 function eliteCut(s,lost,x,z){
   const e=s.elite;
   if (!e || !lost || s.won || s.lost) return;
-  let n=e.spare; e.spare=0;
+  let n=e.spare,extra=0; e.spare=0;
   if (e.leader==='rookie') e.returning=true;
   if (!e.cut){
     if (e.leader==='colonel') n+=2*e.grade;
-    if (e.trip==='reserve') n+=e.boost?2:1;
+    if (e.trip==='reserve') extra=e.boost?2:1;
     e.cut=true;
   }
-  if (n) eliteRecall(s,x,z,Infinity,n,s.nextStray-lost);
+  if (n+extra){
+    const saved=eliteRecall(s,x,z,Infinity,n+extra,s.nextStray-lost);
+    e.tripHits+=Math.max(0,saved-n);
+  }
 }
 function eliteShorten(s,sec,count=5){
   const list=s.elite.team.filter(h=>h.ready>Math.max(s.t,h.last+CREW.floor)).sort((a,b)=>b.ready-a.ready||a.pos-b.pos).slice(0,count);
@@ -2849,10 +2866,10 @@ function eliteShorten(s,sec,count=5){
   return list.length;
 }
 function eliteSkill(a){ return a.skill || (a.skill={hold:0,slowUntil:0,slow:0,pull:null}); }
-function elitePull(s,a,c,dist,time,hold=0){
+function elitePull(s,a,c,dist,time,hold=0,baseRange=Infinity){
   const f=eliteSkill(a), d=Math.hypot(a.x-c.cx,a.z-c.cz), amount=Math.min(dist,Math.max(0,d-.25));
   if (amount>0 && (!f.pull || f.pull.left<amount)){
-    f.pull={x:c.cx,z:c.cz,left:amount,speed:amount/time,until:s.t+time};
+    f.pull={x:c.cx,z:c.cz,left:amount,speed:amount/time,until:s.t+time,extended:s.elite.trip==='herd' && d>baseRange};
   }
   if (hold) f.hold=Math.max(f.hold,s.t+time+hold);
 }
@@ -2863,7 +2880,9 @@ function eliteSlow(s,a,k,until){
 // Встраиваемся до штатного разрешения стен и разделения соседей, без переноса через воду или загон.
 function eliteMotion(s,a){
   const f=a.skill,p=f.pull;
-  if (p && (p.until<s.t-1e-6 || p.left<1e-5 || !eliteOpen(s,a,p.x,p.z))) f.pull=null;
+  if (p && (p.until<s.t-1e-6 || p.left<1e-5 || !eliteOpen(s,a,p.x,p.z))){
+    f.pull=null; a.vx=a.vz=0;  // скорость тяги не переходит в самостоятельное движение
+  }
   if (f.pull){
     const dx=p.x-a.x,dz=p.z-a.z,d=Math.hypot(dx,dz)||1e-6;
     const ds=Math.min(p.left,p.speed*CFG.DT,Math.max(0,d-.23));
@@ -2871,18 +2890,19 @@ function eliteMotion(s,a){
     if (!ds || blocked(s,x,z,a.r) || !sameBank(s,a.x,a.z,x,z)){
       f.pull=null; a.vx=a.vz=0;
     } else {
+      if (p.extended){ s.elite.tripHits++; p.extended=false; }
       p.left-=ds; a.vx=(x-a.x)/CFG.DT; a.vz=(z-a.z)/CFG.DT;
     }
     return true;
   }
   if (f.hold>s.t){ a.vx=a.vz=0; return true; }
-  if (f.slowUntil>s.t){ a.vx*=1-f.slow; a.vz*=1-f.slow; }
   return false;
 }
 function elitePulse(s,echo){
   const {loop,st}=echo;
   const hits=eliteNear(s,echo,s.FX*2+s.FZ*2).filter(a=>pointInPoly(a.x,a.z,loop)).slice(0,st.n);
   for (const a of hits) eliteHold(s,a,st.hold+echo.extra);
+  if (hits.length && echo.extra) s.elite.tripHits++;
   if (hits.length) emit(s,'echo',{x:echo.cx,z:echo.cz,loop});
 }
 function eliteStep(s){
@@ -2949,7 +2969,7 @@ function eliteFire(s,c,h,targets){
   const until=s.t+(st.time||0)+extra;
   switch(h.id){
     case 'magnet': case 'sing':
-      for (const a of targets) elitePull(s,a,c,st.dist,st.time,st.hold);
+      for (const a of targets) elitePull(s,a,c,st.dist,st.time,st.hold,st.r);
       break;
     case 'tesla':
       if (targets.length===1) eliteHold(s,targets[0],1+extra);
@@ -2957,7 +2977,7 @@ function eliteFire(s,c,h,targets){
       break;
     case 'cook':
       e.food={x:c.cx,z:c.cz,until:s.t+st.time};
-      for (const a of targets) elitePull(s,a,c,st.r+1.2,st.time,st.hold);
+      for (const a of targets) elitePull(s,a,c,st.r+1.2,st.time,st.hold,st.r);
       break;
     case 'doc':
       if (!eliteRecall(s,c.cx,c.cz,st.r,st.n)) e.spare=st.save;
@@ -2978,6 +2998,8 @@ function eliteFire(s,c,h,targets){
       e.echo={cx:c.cx,cz:c.cz,loop:c.loop,until:s.t+st.time,st,extra};
       break;
   }
+  // Для Phantom считаем попадание эха, а не только запись петли.
+  if (extra && ['tesla','scout','cryo','genetic'].includes(h.id)) e.tripHits++;
   h.used++; h.last=s.t; h.ready=s.t+Math.max(CREW.floor,h.cd); h.charge=0;
   if (!e.shots) e.first=s.t-(s.tutT||0);
   e.shots++;
@@ -3008,7 +3030,7 @@ function eliteDeliver(s,c,ids){
   eliteFollow(s,c,ids);
   if (e.returning){ e.returning=false; eliteRecall(s,c.cx,c.cz,4,e.grade===1?1:2); }
   if (e.leader==='captain' && ids.length>=2) eliteShorten(s,e.grade*.5);
-  if (e.trip==='rhythm' && ids.length>=3) eliteShorten(s,e.boost?1:.5);
+  if (e.trip==='rhythm' && ids.length>=3) e.tripHits+=eliteShorten(s,e.boost?1:.5);
   const full=e.leader==='emperor' && e.rings%(e.grade===1?4:3)===0;
   const volley=full && e.grade===3 ? 3 : 2;
   const ready=[];
@@ -5456,10 +5478,14 @@ function stepAnimals(s){
     if (a.lift){ tvx = 0; tvz = 0; }                                // «Тарелка»: в луче — висит
     if (a.lockedUntil > s.t){ tvx = 0; tvz = 0; a.mode = 'stare'; a.lookX = Ld.x - a.x; a.lookZ = Ld.z - a.z; }   // «Наводка»: захвачен — замер, смотрит на прицел
     if (a.rk){ const f = a.ra ? 0 : CFG.PILE.PIN_SLOW; tvx *= f; tvz *= f; if (a.ra){ a.mode = 'stare'; a.lookX = Ld.x - a.x; a.lookZ = Ld.z - a.z; } }   // «Куча-мала»: окружают — сбавляет шаг, окружили — замер
-    const k = fast ? 1 : s.ice ? iceGrip(s, a) : Math.min(1, CFG.STEER_A * dt);   // на льдине испуганный зверь потом скользит юзом; разбег — сразу во всю прыть
-    a.vx += (tvx - a.vx) * k; a.vz += (tvz - a.vz) * k;
-    if (a.swim){ a.vx = 0; a.vz = 0; }
     const heldByCrew = a.skill && eliteMotion(s,a);
+    if (!heldByCrew){
+      // Замедляется целевая скорость шага. Повторное умножение инерции каждый кадр почти останавливало зверя.
+      if (a.skill?.slowUntil>s.t){ tvx*=1-a.skill.slow; tvz*=1-a.skill.slow; }
+      const k = fast ? 1 : s.ice ? iceGrip(s, a) : Math.min(1, CFG.STEER_A * dt);   // на льдине испуганный зверь потом скользит юзом; разбег — сразу во всю прыть
+      a.vx += (tvx - a.vx) * k; a.vz += (tvz - a.vz) * k;
+      if (a.swim){ a.vx = 0; a.vz = 0; }
+    }
     const px = a.x, pz = a.z;
     a.x += a.vx * dt; a.z += a.vz * dt;
     if (s.wind && !a.swim && !heldByCrew) windPush(s, a, sandAnimalV(a));          // порыв сносит и зверей
@@ -6997,11 +7023,11 @@ const bStr = v => String(v === undefined || v === null ? '' : v).slice(0, 24);  
 const bArgs = a => { try { return JSON.stringify(a).slice(0, 300); } catch (e) { return '?'; } };
 const BRIDGE = {
   ready: false, q: [], open: null, closed: null, evN: 0, late: null, subs: false, leaving: false,
-  get on(){ try { return !!window.pfSdk; } catch (e) { return false; } },
+  get on(){ try { return !!(void 0); } catch (e) { return false; } },
   lv(){ try { return RC.bridge_level_calls !== false; } catch (e) { return true; } },        // RC ещё не объявлен — умолчание true
   raw(path, args){
     try {
-      const k = path.split('.'); let o = window.pfSdk;
+      const k = path.split('.'); let o = (void 0);
       for (let i = 0; i < k.length - 1; i++) o = o?.[k[i]];
       const f = o?.[k[k.length - 1]];
       return typeof f === 'function' ? f.apply(o, args) : undefined;
@@ -7028,13 +7054,26 @@ const BRIDGE = {
   },
   listen(){
     if (this.subs || !this.on) return; this.subs = true;
-    this.raw('on', ['pause', () => { log('bridge', 'event', 'pause'); onHidden(true); }]);
-    this.raw('on', ['resume', () => { log('bridge', 'event', 'resume'); onHidden(false); }]);
+    this.raw('on', ['pause', () => {
+      if (this.crewLate?.close) this.crewLate.paused=true;
+      log('bridge', 'event', 'pause'); onHidden(true);
+    }]);
+    this.raw('on', ['resume', () => {
+      log('bridge', 'event', 'resume'); onHidden(false);
+      // Оболочка вернула управление. Даём обычному ответу SDK закончить текущий такт.
+      // Если Promise так и не завершится, игрок уже может уйти со своей бесплатной пачкой.
+      const ad=this.crewLate;
+      if (ad?.paused && ad.close){ ad.paused=false; setTimeout(ad.close,0); }
+    }]);
     this.raw('on', ['rewardLate', (id) => this.lateFire(id)]);
   },
   settings(){ try { return this.ask('settings.set', { sound: !G.save.muted, music: G.save.music !== false, vibration: true }); } catch (e) { return Promise.resolve(); } },
   lateFire(id){
-    if (this.crewLate && id===this.crewLate.id){ this.crewLate.give(); return; }
+    const crew=this.crewLate;
+    if (crew && id===crew.id){
+      try { crew.give(); } finally { crew.close?.(); }
+      return;
+    }
     if (this.crewLate && id===undefined) return this.drop('anonymous-reward');
     const L = this.late;
     if (!L || (id !== undefined && id !== L.id)){ log('bridge', 'late-drop', id); return; }
@@ -7741,7 +7780,7 @@ let renderer = null;
 // В дев-сборке — UFO_SQUAD.rc({ gpu_safe: true }) до первой партии или ?pf.gpu=safe у подставного моста.
 const GPU = { safe: false };
 function gpuSafe(){
-    try { return window.pfSdk?.gpu?.safe === true; } catch (e) { return false; }
+    try { return (void 0)?.gpu?.safe === true; } catch (e) { return false; }
 }
 function applyGpuSafe(){
   G.dprCap = 1; DPRA.lock = true; if (W.shadows) W.shadows.off = true;
@@ -13430,7 +13469,7 @@ const RC = { levels_order: '', skip_levels: [], levels_loop_from: 18, loop_from_
   cosmetic_prices: [250, 400, 600, 900, 1200], bridge_level_calls: true, events_per_level_max: 40,
   battle_after_level: 26, lab_squad_on: false, squad_auto_up: false };
 function readSdkConfig(){
-  const sdk = window.pfSdk; if (!sdk || !sdk.config || typeof sdk.config.get !== 'function') return;
+  const sdk = (void 0); if (!sdk || !sdk.config || typeof sdk.config.get !== 'function') return;
   const val = v => { if (typeof v === 'string'){ try { return JSON.parse(v); } catch (e) { return v; } } return v; };
   const num = (v, d, lo=0, hi=1e9) => {
     const raw=val(v), n=typeof raw==='string' && raw.trim() ? Number(raw) : raw;
@@ -14530,7 +14569,8 @@ REWARD_HOOKS.push((s,rows,{li,first})=>{
   if (!crewOn() || s.bonus || s.mode!=='campaign' || !G.save.roster) return;
   const r=G.save.roster, d=s.dRun, lapN=G.save.lapN||0;
   if (s.elite?.prize>0) rows.push({k:'elite',txt:'Geneticist · marked animals',gems:s.elite.prize});
-  const c=s.crewResult=crewWin(G.save,{li,first,leader:s.elite?.leader||r.leader,lapN,forward:!!d?.loop&&lapN>d.lapN,
+  const c=s.crewResult=crewWin(G.save,{li,first,leader:s.elite?.leader||r.leader,trip:s.elite?.trip,tripHits:s.elite?.tripHits,
+    lapN,forward:!!d?.loop&&lapN>d.lapN,
     round:d?.loop ? 1+Math.floor((d.lapN+(d.off||0))/Math.max(1,RING.loop.length)) : 0});
   if (!c) return;
   for (const id of [...c.heroes,c.general,RC.crew_ships_on&&c.ship].filter(Boolean)){
@@ -14594,12 +14634,14 @@ function crewWatch(){
   function close(){
     if (!active) return;
     active=false; clearTimeout(watchdog); G.adOn=false;
+    if (BRIDGE.crewLate?.give===give) delete BRIDGE.crewLate.close;
     musicFor(G.screen);
     if (BRIDGE.crewLate?.give===give && G.screen==='win' && G.s?.crewResult===c){
       goto('win'); toast('Pick one pack for free',1600);
     }
   }
   const watchdog=setTimeout(close,90000);
+  BRIDGE.crewLate.close=close;
   BRIDGE.ask('ads.rewarded',CREW_VIDEO).then(ok=>{ try{ if (ok===true) give(); } finally { close(); } });
 }
 ACTS.crewboth=crewWatch; ACTS.crewboth.stay=true;
@@ -14677,6 +14719,15 @@ function crewSpread(items,choice=-1,active=false){
     '<i class="cTick">'+ic('check',14,3.8)+'</i></button>' :
     '<span class="cGot cSpread" role="img" aria-label="'+summary+'">'+html+'</span>';
 }
+function crewTripCount(id,n){
+  const unit={herd:'extra pull',storm:'extension',rhythm:'recharge'}[id];
+  return n+' '+(unit?unit+(n===1?'':'s'):'saved');
+}
+function crewTripSummary(uses){
+  const ids=Object.keys(uses);
+  if (ids.length!==1) return 'Trip · '+Object.values(uses).reduce((a,b)=>a+b,0)+' boosts';
+  return crewTrip(ids[0]).name+' · '+crewTripCount(ids[0],uses[ids[0]]);
+}
 function crewBanner(s){
   const c=s.crewResult;
   if (!c?.progress || c.w<2) return null;
@@ -14691,7 +14742,7 @@ function crewBanner(s){
     left='Pick 1 free pack';
     right=c.heroes.length?crewHero(c.heroes[0]).name+' joined!':c.ship&&RC.crew_ships_on?crewShip(c.ship).name+' unlocked!':
       c.promotions.length?crewGeneral(c.promotions[0]).name+' rank '+crewRoman(r.grade[c.promotions[0]]):
-      c.w%5===0&&s.elite?.trip?crewTrip(s.elite.trip).name+' · '+s.elite.shots+' skills':crewGoal(r);
+      c.w%5===0&&c.trip&&(s.eRet||s.eGifts?.length)?crewTripSummary(c.trip):crewGoal(r);
     html=p.ids.map((id,i)=>{
       const list=crewDistribution(r,p,i), rank=r.rank[id], h=crewHero(id);
       if (list.length>2) return crewSpread(list,i,p.pick===i);
@@ -14721,9 +14772,9 @@ function crewBanner(s){
 function crewVictoryNote(s){
   const c=s.crewResult, gift=s.eRet||s.eGifts?.[s.eGifts.length-1];
   if (gift && cosItem(gift)) return 'Gift · '+cosItem(gift).name;
+  if (c.trip && c.w%5===0) return crewTripSummary(c.trip);
   if (c.ship && RC.crew_ships_on) return crewShip(c.ship).name+' unlocked';
   if (c.heroes.length===1) return crewHero(c.heroes[0]).name+' joined';
-  if (s.elite?.trip && c.w%5===0) return crewTrip(s.elite.trip).name+' · '+s.elite.shots+' skills';
   if (s.elite?.shots) return s.elite.shots+' skill'+(s.elite.shots===1?'':'s')+' used';
   return 'Peak squad '+s.peak;
 }
@@ -14749,7 +14800,8 @@ function crewRewardNotes(s){
   const e=s.elite;
   if (e){
     for (const item of e.team) row(crewFace(item.id),crewHero(item.id).name,'Skill ×'+item.used);
-    if (e.trip) row(crewSign('boost'),crewTrip(e.trip).name,c.w%5===0?'Complete':c.w%5+'/5 wins');
+    for (const [id,n] of Object.entries(c.trip||{}))
+      row(crewSign('boost'),crewTrip(id).name+' · '+(c.w%5||5)+'/5',crewTripCount(id,n));
   }
   return lines.length?'<div class="crewNotes">'+lines.join('')+'</div>':'';
 }
@@ -14982,6 +15034,7 @@ function crewTrips(r){
     '<p>'+(locked?'Active for '+crewWinsText(5-r.step%5)+'.':'Pick one for the next five wins. Your first flight locks it in.')+'</p>'+
     options.map(o=>crewButton('trip:'+o.id,'<strong>'+o.name+'</strong><span>'+o.text[0]+'<small>Flight 3 · '+o.text[1]+'</small></span>'+
       (current===o.id?ic('check',21,3.5):''),'cTrip',crewPressed(o.id===current)+(locked?' disabled':'')+' style="--unit:'+o.col+'"')).join('')+
+    (locked && r.step%5 && Object.keys(r.trip.uses).length?'<p>'+crewTripSummary(r.trip.uses)+'</p>':'')+
     '<small>'+(r.step%5>=2?'Boost active':'Stronger from the third flight')+' · Bonuses and replays are free.</small></article>';
 }
 function crewHtml(){
