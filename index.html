@@ -2469,7 +2469,7 @@ const CREW = CFG.CREW = {
     {id:'magnet',name:'Magnet',w:3,need:1,rarity:0,col:'#ff625a',mark:'magnet',aim:'pull',
       text:'Pulls nearby animals together.',up:['Range 4.5 m','Pull 2 animals','Ready in 5s','Pull 1.8 m','Pull 3 animals']},
     {id:'tesla',name:'Tesla',w:3,need:1,rarity:1,col:'#46cafc',mark:'bolt',aim:'mark',
-      text:'Link two animals. Catch one and the other follows.',up:['Link for 4s','Link 3 animals','Ready in 5s','Range 5 m','Stun for 1.5s']},
+      text:'Link two animals. Catch one and the other follows.',up:['Link 3 animals','Link for 4s','Ready in 5s','Range 5 m','Stun for 1.5s']},
     {id:'cook',name:'Chef',w:9,need:4,rarity:0,col:'#ff9737',mark:'food',aim:'pull',
       text:'Drops a snack that lures a herd.',up:['Range 5 m','Invite 4 animals','Ready in 5s','Lure for 4s','Hold for 1s']},
     {id:'doc',name:'Doc',w:14,need:4,rarity:0,col:'#58e09e',mark:'cross',aim:'rescue',
@@ -2775,7 +2775,7 @@ function eliteStats(id,lv){
   const u2=lv>=2, u3=lv>=3, u5=lv>=5, max=lv===6;
   switch(id){
     case 'magnet': return {r:u2?4.5:3.5,n:max?3:u3?2:1,dist:u5?1.8:1.2,time:.4};
-    case 'tesla': return {r:u5?5:3.5,n:u3?3:2,time:u2?4:3,hold:max?1.5:0};
+    case 'tesla': return {r:u5?5:3.5,n:u2?3:2,time:u3?4:3,hold:max?1.5:0};
     case 'cook': return {r:u2?5:4,n:u3?4:3,time:u5?4:3,hold:max?1:0};
     case 'doc': return {r:u2?7:5,n:max?4:u3?3:2,save:u5?2:1};
     case 'scout': return {r:u2?10:8,n:u3?3:2,time:max?6:4,slow:u5 ? .35 : .2};
@@ -14515,7 +14515,9 @@ function crewReceipt(receipt,from){
   const r=G.save.roster, source=receipt.pick===2||receipt.late?'ads':'free';
   for (const {id,n} of receipt.items) BRIDGE.item('cards_'+id,r.cards[id]-n,source);
   for (const id of receipt.ranks) crewUpReport(id,r.rank[id]);
-  BRIDGE.ev('crew_take',{p1:receipt.id,p2:receipt.total,p3:receipt.pick,e1:from,e2:receipt.items.map(x=>x.id+'+'+x.n).join(' '),tag:receipt.late?'late':source});
+  // В одной выдаче до 8 разных получателей. 9 чисел в порядке CREW.heroes занимают 17 из 24 символов SDK.
+  const amounts=CREW.heroes.map(h=>receipt.items.find(x=>x.id===h.id)?.n||0).join(',');
+  BRIDGE.ev('crew_take',{p1:receipt.id,p2:receipt.total,p3:receipt.pick,e1:from,e2:amounts,tag:receipt.late?'late':source});
 }
 BOOT_HOOKS.push(()=>{
   if (!crewOn()) return;
@@ -14695,7 +14697,7 @@ function crewBanner(s){
       if (list.length>2) return crewSpread(list,i,p.pick===i);
       const n=list[0].n, up=rank===1&&r.cards[id]+n>=CREW.counts[0], q=crewPrice(G.save,'hero',id);
       const sub=list.length>1 ? list.slice(1).map(a=>crewHero(a.id).name+' +'+a.n).join(' ') :
-        up ? 'Lv 2 · '+(id==='magnet'?'4.5 m':id==='tesla'?'4 sec':h.up[0]) : q?'Lv '+rank+' · '+(q.have+n)+'/'+q.need+' cards':'Max level';
+        up ? 'Lv 2 · '+(id==='magnet'?'4.5 m':id==='tesla'?'Link 3':h.up[0]) : q?'Lv '+rank+' · '+(q.have+n)+'/'+q.need+' cards':'Max level';
       return choice('pickcrew:'+i,id,p.pick===i,h.name+' +'+n,sub);
     }).join('');
   } else if (c.w===3){
@@ -14927,13 +14929,30 @@ function crewProgress(o,r){
     '<div class="cUp">'+crewBar(label,q.have,q.need,q.have>=q.need?'#73db64':'#61bfff')+
     crewButton('cup:'+id,(q.price?'Upgrade ':'')+text,'cAction cPay',q.ready?'':'disabled')+'</div>';
 }
+// В карточке — текущие базовые параметры. Бонусы генерала и экспедиции действуют в бою.
+function crewAbility(id,rank){
+  const a=eliteStats(id,rank);
+  const group=a.n===1?'1 animal':'up to '+a.n+' animals';
+  switch(id){
+    case 'magnet': return 'Pulls '+group+' '+a.dist+' m closer. Range '+a.r+' m.';
+    case 'tesla': return 'Links '+a.n+' animals for '+a.time+'s. Catch one to pull '+(a.hold?'and stun ':'')+'the rest.';
+    case 'cook': return 'Lures '+group+' within '+a.r+' m for '+a.time+'s.'+(a.hold?' Holds them for '+a.hold+'s.':'');
+    case 'doc': return 'Recalls up to '+a.n+' strays within '+a.r+' m or saves '+a.save+' on a cut.';
+    case 'scout': return 'Spots '+group+' within '+a.r+' m. Slows them by '+Math.round(a.slow*100)+'% for '+a.time+'s.';
+    case 'cryo': return 'Freezes '+group+' within '+a.r+' m for '+a.time+'s.'+(a.slow?' Then slows them by '+Math.round(a.slow*100)+'%.':'');
+    case 'genetic': return 'Marks '+group+' for '+a.time+'s. Catch and win for +'+a.price+' crystals each.';
+    case 'phantom': return 'Loop again in '+a.time+'s to freeze '+group+' for '+a.hold+'s.'+(a.repeat?' Pulses twice.':'');
+    case 'sing': return 'Pulls '+group+' '+a.dist+' m into a vortex.'+(a.hold?' Holds them for '+a.hold+'s.':' Range '+a.r+' m.');
+  }
+  return crewHero(id).text;
+}
 function crewInfo(o,r,u){
   const id=o.id, hero=crewHero(id), general=crewGeneral(id), ship=crewShip(id), ready=crewUnlocked(r,id);
   const rank=hero?r.rank[id]:r.grade[id], acts=[], cat=hero?['Common','Rare','Unique'][o.rarity]:general?'General':'Saucer';
   let name=o.name, copy=general?o.text[(rank||1)-1]:o.text, detail='';
   if (general) name+=' '+crewRoman(rank||1);
-  if (hero&&ready) name+=' · Lv '+rank;
-  const slots=general?' · '+o.slots[(rank||1)-1]+' slots':'';
+  if (hero&&ready){ name+=' · Lv '+rank; copy=crewAbility(id,rank); }
+  const slots=general?' · '+o.slots[(rank||1)-1]+' slots':hero&&ready?' · '+CREW.cooldown[rank-1]+'s base cooldown':'';
   if (!ready){
     detail='<div class="cLocked">'+ic('lock',18,2.4)+'Unlock at '+crewWinsText(o.w)+'</div>';
     if (hero) detail+=crewBar('Recruit · '+crewHire(o,r)+'/'+o.need+' cards',crewHire(o,r),o.need,'#b592ff')+
