@@ -823,6 +823,7 @@ button:focus-visible{outline:3px solid #51deff;outline-offset:3px}
 .crewTop,.crewBody,.cClothes,.closet .bigbtn{position:relative;z-index:1}
 .crewTop{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:49px}
 .crewTop .title{margin:0 auto 0 0;font-size:clamp(25px,7vw,34px);line-height:1.2}
+.crewTop .title.crewNote{min-width:0;font:900 clamp(14px,4.35vw,18px)/1.14 var(--round);-webkit-text-stroke:0;text-shadow:0 2px 0 #181137;color:#bcff78;overflow-wrap:anywhere}
 .crewBody{margin:0 -14px;padding:3px 14px 8px;overflow-x:hidden}
 .crewFormation,.cPositions,.crewLine,.crewLead,.leaderBtn,.cMini,.crewSlot,.crewRail,.crewTabs,.cAction,.cAbout,.cRow,.cUp,.cSwatches,.cThread,.cTrip,.cLocked,.crewMax{display:flex;align-items:center}
 .crewFormation{flex-direction:column;align-items:stretch;gap:8px;position:relative;padding:0 0 9px}
@@ -12061,6 +12062,7 @@ let bannerUntil = 0, toastUntil = 0;
 function banner(html, sub){ const b = $('banner'); b.innerHTML = html + (sub ? '<small>' + sub + '</small>' : ''); b.classList.remove('hide'); bannerUntil = performance.now() + 2200; fxStart('banner', 2.2, html); }
 function hurtFlash(){ if (SH.REDUCED) return; const el = $('hurt'); el.classList.remove('on'); void el.offsetWidth; el.classList.add('on'); }
 function toast(msg, ms){ if (G.screen === 'game'){ log('event', 'toast.skip', msg.slice(0, 40)); return; }   // 28.10 (вечер, Андрей): «надписи снизу под пальцем не видны вообще — проще убрать»: в партии строки внизу нет
+  if (G.screen==='crew' && crewFeedback(msg,ms)) return;
   const t = $('toast'); t.classList.toggle('aboveWin',G.screen==='win' && !!G.s?.crewResult); t.textContent = msg; t.classList.remove('hide'); toastUntil = performance.now() + (ms || 1800); fxStart('toast', (ms || 1800) / 1000, msg); }
 // ===========================================================================
 // Интерфейс по холсту Claude Design «UFO Squad UI» (03.10): иконки, кристалл, звёзды, портреты моделей, схемы правил, экраны.
@@ -14902,6 +14904,23 @@ function crewPaint(g,id){
   ud.rim.material.color.set(c?shade(c,.52):'#9d95f0');
 }
 // Ангар. Поле не перестраивается при выборе. Назад сохраняет выбор награды и позицию на карте.
+// В ангаре снизу есть кнопки. Подтверждение на мгновение занимает только заголовок.
+let crewNoteTimer;
+function crewFeedback(msg,ms){
+  const title=document.querySelector('.crewTop h1');
+  if (!title) return false;
+  const name=title.dataset.original || title.textContent;
+  title.dataset.original=name;
+  clearTimeout(crewNoteTimer);
+  title.textContent=msg;
+  title.classList.add('crewNote');
+  crewNoteTimer=setTimeout(()=>{
+    if (!title.isConnected) return;
+    title.textContent=name;
+    title.classList.remove('crewNote');
+  },ms || 1800);
+  return true;
+}
 function crewOpen(general){
   if (!crewReady()) return;
   const r=G.save.roster, team=r.teams[r.leader], ready=crewUpList(r);
@@ -15052,7 +15071,7 @@ function crewHtml(){
   if (RC.crew_trip_on&&r.step>=5) tabs.push(['trip','Trip']);
   const content=u.tab==='trip'?crewTrips(r):crewRail(r,u)+crewInfo(crewMember(u.id),r,u);
   return '<div class="scr space hangar">'+starfield(58,72)+
-    '<div class="crewTop">'+crewButton('crewback',ic('back',23,3),'ibtn dark','aria-label="Back"')+'<h1 class="title">Crew</h1>'+gemPill(G.save.gems||0)+'</div>'+
+    '<div class="crewTop">'+crewButton('crewback',ic('back',23,3),'ibtn dark','aria-label="Back"')+'<h1 class="title" aria-live="polite" aria-atomic="true">Crew</h1>'+gemPill(G.save.gems||0)+'</div>'+
     '<div class="crewBody scroll">'+crewFormation(r,u)+'<nav class="crewTabs">'+tabs.map(([k,label])=>crewButton('ct:'+k,label,'',crewPressed(k===u.tab))).join('')+'</nav>'+
     content+'<div class="crewHint">'+(u.tab==='hero'?'Positions 8 & 10 charge on every loop. The others take two.':u.tab==='general'?'Win different missions under each general to rank up.':u.tab==='ship'?'Upgrade abduction speed in the Lab.':'A new pair unlocks after five wins.')+'</div></div></div>';
 }
@@ -15146,7 +15165,7 @@ function crewWardrobe(r,u){
   const opt=(o,hat)=>crewButton((hat?'chat:':'csuit:')+o.key,(o.ico||'<i style="background:'+(o.color||'#fbf4e3')+'"></i>')+
     '<span>'+o.name+(o.lock?'<small>'+o.lock+'</small>':'')+'</span>'+(o.lock?ic('lock',14):''),'cThread',crewPressed((hat?copy.hat:copy.suit)===o.key)+(o.lock?' disabled':''));
   return '<div class="scr space hangar closet">'+starfield(58,72)+
-    '<div class="crewTop">'+crewButton('crewback',ic('back',23,3),'ibtn dark','aria-label="Cancel"')+'<h1 class="title">'+who+'</h1><span></span></div>'+
+    '<div class="crewTop">'+crewButton('crewback',ic('back',23,3),'ibtn dark','aria-label="Cancel"')+'<h1 class="title" aria-live="polite" aria-atomic="true">'+who+'</h1><span></span></div>'+
     '<div class="dressPreview" style="--role:'+crewTint(id)+'">'+pic(key)+'</div>'+
     '<div class="cClothes scroll"><h3>'+(id==='ship'?'Hull color':'Suits')+'</h3><div class="cSwatches">'+suits.map(o=>opt(o,false)).join('')+'</div>'+
     (hats.length?'<h3>Headwear</h3><div class="cSwatches">'+hats.map(o=>opt(o,true)).join('')+'</div>':'')+
